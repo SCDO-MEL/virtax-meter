@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Real Kernel-Measured eBPF Overhead Microbenchmark for virtax-meter v0.2.0
+# Real Kernel-Measured eBPF Overhead Microbenchmark for virtax-meter v0.3.0
 # Uses Linux kernel.bpf_stats_enabled=1 + bpftool -j prog show to measure exact
 # per-invocation nanoseconds (run_time_ns / run_cnt) on real Virtax microVMs,
 # plus attached vs detached HTTPS / TCP latency comparison.
@@ -28,14 +28,14 @@ PREV_BPF_STATS=$(sysctl -n kernel.bpf_stats_enabled 2>/dev/null || echo 0)
 cleanup() {
   set +e
   SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=$PREV_BPF_STATS" >/dev/null 2>&1 || true
-  [ -n "$BENCH_ID" ] && vx machine stop "$BENCH_ID" >/dev/null 2>&1 || true; sleep 2; vx machine remove "$BENCH_ID" --disks >/dev/null 2>&1 || true
+  [ -n "$BENCH_ID" ] && vx machine stop "$BENCH_ID" >/dev/null 2>&1 || true; sleep 2; vx machine remove "$BENCH_ID" --disks all >/dev/null 2>&1 || true
   [ -n "$BENCH_DISK" ] && vx disk remove "$BENCH_DISK" >/dev/null 2>&1 || true
   SUDO_RUN "bash -c 'kill \$(cat /tmp/virtax-meter-bench.pid 2>/dev/null) 2>/dev/null || true; rm -f /tmp/virtax-meter-bench.pid /tmp/vm-bench-env $AUDIT_LOG $DAEMON_LOG'" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 echo "=========================================================================="
-echo "virtax-meter v0.2.0 — Real Kernel eBPF Overhead Microbenchmark"
+echo "virtax-meter v0.3.0 — Real Kernel eBPF Overhead Microbenchmark"
 echo "Host: $(uname -srm) | CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
 echo "=========================================================================="
 
@@ -83,7 +83,7 @@ echo ">>> Phase 1: Baseline (virtax-meter DETACHED) — 20x HTTPS GET https://ex
 measure_https "DETACHED (Virtax TCX only)"
 
 echo ""
-echo ">>> Phase 2: Enabling kernel.bpf_stats_enabled=1 and attaching virtax-meter v0.2.0"
+echo ">>> Phase 2: Enabling kernel.bpf_stats_enabled=1 and attaching virtax-meter v0.3.0"
 SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=1" >/dev/null
 umask 077
 cat > /tmp/vm-bench-env <<EOF

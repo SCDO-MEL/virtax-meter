@@ -59,6 +59,10 @@ pub struct ResourceCounters {
     pub rx_packets: u64,
     pub tx_dropped_packets: u64,
     pub tx_dropped_bytes: u64,
+    #[serde(default)]
+    pub tx_throttled_packets: u64,
+    #[serde(default)]
+    pub tx_throttled_bytes: u64,
     pub vcpu_ns: u64,
     pub vm_exits: u64,
     pub egress_flows: u64,
@@ -73,6 +77,8 @@ impl ResourceCounters {
         self.rx_packets = self.rx_packets.saturating_add(other.rx_packets);
         self.tx_dropped_packets = self.tx_dropped_packets.saturating_add(other.tx_dropped_packets);
         self.tx_dropped_bytes = self.tx_dropped_bytes.saturating_add(other.tx_dropped_bytes);
+        self.tx_throttled_packets = self.tx_throttled_packets.saturating_add(other.tx_throttled_packets);
+        self.tx_throttled_bytes = self.tx_throttled_bytes.saturating_add(other.tx_throttled_bytes);
         self.vcpu_ns = self.vcpu_ns.saturating_add(other.vcpu_ns);
         self.vm_exits = self.vm_exits.saturating_add(other.vm_exits);
         self.egress_flows = self.egress_flows.saturating_add(other.egress_flows);
@@ -89,6 +95,10 @@ pub struct RawSample {
     pub rx_packets: u64,
     pub tx_dropped_packets: u64,
     pub tx_dropped_bytes: u64,
+    #[serde(default)]
+    pub tx_throttled_packets: u64,
+    #[serde(default)]
+    pub tx_throttled_bytes: u64,
     pub vcpu_ns: u64,
     pub vm_exits: u64,
     pub sampled_at_ms: u64,
@@ -165,4 +175,31 @@ pub struct TenantBillingSummary {
     pub machine_count: usize,
     pub epoch_count: usize,
     pub totals: ResourceCounters,
+}
+
+/// Per-microVM in-kernel token-bucket egress rate limit.
+/// `rate_bytes_per_sec == 0` means unlimited (no bucket installed in the kernel map).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimit {
+    pub rate_bytes_per_sec: u64,
+    pub burst_bytes: u64,
+}
+
+impl RateLimit {
+    pub fn new(rate_bytes_per_sec: u64, burst_bytes: u64) -> Self {
+        let burst_bytes = if burst_bytes == 0 { rate_bytes_per_sec } else { burst_bytes };
+        Self { rate_bytes_per_sec, burst_bytes }
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.rate_bytes_per_sec > 0
+    }
+}
+
+/// One decoded KVM VM-exit reason bucket for a microVM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvmExitReasonCount {
+    pub reason: u32,
+    pub label: String,
+    pub count: u64,
 }

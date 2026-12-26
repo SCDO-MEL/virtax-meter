@@ -21,6 +21,16 @@ pub fn render_prometheus(ledger: &LineageLedger) -> String {
     let _ = writeln!(out, "# TYPE virtax_meter_tx_dropped_bytes_total counter");
     let _ = writeln!(out, "# HELP virtax_meter_policy_enforce Current per-microVM eBPF policy mode (0=audit, 1=enforce).");
     let _ = writeln!(out, "# TYPE virtax_meter_policy_enforce gauge");
+    let _ = writeln!(out, "# HELP virtax_meter_tx_throttled_packets_total Total egress packets dropped in-kernel by the per-microVM token-bucket rate limiter.");
+    let _ = writeln!(out, "# TYPE virtax_meter_tx_throttled_packets_total counter");
+    let _ = writeln!(out, "# HELP virtax_meter_tx_throttled_bytes_total Total egress bytes dropped in-kernel by the per-microVM token-bucket rate limiter.");
+    let _ = writeln!(out, "# TYPE virtax_meter_tx_throttled_bytes_total counter");
+    let _ = writeln!(out, "# HELP virtax_meter_policy_rate_limit_bps Configured per-microVM egress token-bucket rate in bytes per second (0 = unlimited).");
+    let _ = writeln!(out, "# TYPE virtax_meter_policy_rate_limit_bps gauge");
+    let _ = writeln!(out, "# HELP virtax_meter_policy_rate_limit_burst_bytes Configured per-microVM egress token-bucket burst size in bytes.");
+    let _ = writeln!(out, "# TYPE virtax_meter_policy_rate_limit_burst_bytes gauge");
+    let _ = writeln!(out, "# HELP virtax_meter_kvm_exits_total KVM VM exits per microVM grouped by Intel VMX exit reason.");
+    let _ = writeln!(out, "# TYPE virtax_meter_kvm_exits_total counter");
 
     for (id, epochs, totals) in ledger.all_machines() {
         let parent = id.parent_machine_id.as_deref().unwrap_or("none");
@@ -59,6 +69,34 @@ pub fn render_prometheus(ledger: &LineageLedger) -> String {
             "virtax_meter_policy_enforce{{machine_id=\"{}\"}} {}",
             id.machine_id, enforce_val
         );
+        let _ = writeln!(
+            out,
+            "virtax_meter_tx_throttled_packets_total{{{drop_labels}}} {}",
+            totals.tx_throttled_packets
+        );
+        let _ = writeln!(
+            out,
+            "virtax_meter_tx_throttled_bytes_total{{{drop_labels}}} {}",
+            totals.tx_throttled_bytes
+        );
+        let rl = ledger.rate_limit(&id.machine_id);
+        let _ = writeln!(
+            out,
+            "virtax_meter_policy_rate_limit_bps{{machine_id=\"{}\"}} {}",
+            id.machine_id, rl.rate_bytes_per_sec
+        );
+        let _ = writeln!(
+            out,
+            "virtax_meter_policy_rate_limit_burst_bytes{{machine_id=\"{}\"}} {}",
+            id.machine_id, rl.burst_bytes
+        );
+        for r in ledger.kvm_exit_reasons(&id.machine_id) {
+            let _ = writeln!(
+                out,
+                "virtax_meter_kvm_exits_total{{machine_id=\"{}\",reason=\"{}\",reason_code=\"{}\"}} {}",
+                id.machine_id, r.label, r.reason, r.count
+            );
+        }
     }
     out
 }
@@ -66,7 +104,7 @@ pub fn render_prometheus(ledger: &LineageLedger) -> String {
 /// Render a human-readable lineage billing tree for CLI / demo output.
 pub fn render_billing_tree(ledger: &LineageLedger) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "VIRTAX-METER LINEAGE BILLING REPORT (v0.2.0)");
+    let _ = writeln!(out, "VIRTAX-METER LINEAGE BILLING REPORT (v0.3.0)");
     let _ = writeln!(out, "==========================================================================");
     for (id, epochs, totals) in ledger.all_machines() {
         let lineage = match (&id.parent_machine_id, &id.source_point_id) {
@@ -102,10 +140,35 @@ pub fn render_billing_tree(ledger: &LineageLedger) -> String {
                 ep.counters.tx_dropped_packets,
                 ep.counters.tx_dropped_bytes,
             );
+            if ep.counters.tx_throttled_packets > 0 {
+                let _ = writeln!(
+                    out,
+                    "  │    rate-limited: throttled={}pkts({}B)",
+                    ep.counters.tx_throttled_packets, ep.counters.tx_throttled_bytes
+                );
+            }
+        }
+        let rl = ledger.rate_limit(&id.machine_id);
+        if rl.is_limited() {
+            let _ = writeln!(
+                out,
+                "  ├─ Rate limit: {} B/s burst={} B (in-kernel token bucket)",
+                rl.rate_bytes_per_sec, rl.burst_bytes
+            );
+        }
+        let top = ledger.top_kvm_exit_reasons(&id.machine_id, 3);
+        if top.is_empty() {
+            let _ = writeln!(out, "  ├─ KVM VM-exit top3: (no exits sampled yet)");
+        } else {
+            let rendered: Vec<String> = top
+                .iter()
+                .map(|r| format!("{}={} (#{})", r.label, r.count, r.reason))
+                .collect();
+            let _ = writeln!(out, "  ├─ KVM VM-exit top3: {}", rendered.join(", "));
         }
         let _ = writeln!(
             out,
-            "  └─ TOTAL: tx={}B rx={}B vcpu={:.2}ms flows={} anomalies={} dropped={}pkts({}B)",
+            "  └─ TOTAL: tx={}B rx={}B vcpu={:.2}ms flows={} anomalies={} dropped={}pkts({}B) throttled={}pkts({}B)",
             totals.tx_bytes,
             totals.rx_bytes,
             totals.vcpu_ns as f64 / 1_000_000.0,
@@ -113,13 +176,15 @@ pub fn render_billing_tree(ledger: &LineageLedger) -> String {
             totals.egress_anomalies,
             totals.tx_dropped_packets,
             totals.tx_dropped_bytes,
+            totals.tx_throttled_packets,
+            totals.tx_throttled_bytes,
         );
     }
     let grand = ledger.cluster_totals();
     let _ = writeln!(out, "--------------------------------------------------------------------------");
     let _ = writeln!(
         out,
-        "CLUSTER TOTAL (zero double-count): tx={}B rx={}B vcpu={:.2}ms flows={} anomalies={} dropped={}pkts({}B)",
+        "CLUSTER TOTAL (zero double-count): tx={}B rx={}B vcpu={:.2}ms flows={} anomalies={} dropped={}pkts({}B) throttled={}pkts({}B)",
         grand.tx_bytes,
         grand.rx_bytes,
         grand.vcpu_ns as f64 / 1_000_000.0,
@@ -127,6 +192,8 @@ pub fn render_billing_tree(ledger: &LineageLedger) -> String {
         grand.egress_anomalies,
         grand.tx_dropped_packets,
         grand.tx_dropped_bytes,
+        grand.tx_throttled_packets,
+        grand.tx_throttled_bytes,
     );
     out
 }

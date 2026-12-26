@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>virtax-meter v0.2.0 — Live eBPF Metering &amp; Kernel Enforcement Console</title>
+<title>virtax-meter v0.3.0 — Live eBPF Metering, Kernel Enforcement &amp; Rate-Limit Console</title>
 <style>
   :root {
     --bg: #0b0f17; --panel: #121826; --border: #233048; --text: #e2e8f0;
@@ -21,19 +21,21 @@
   .pill-ok { background: rgba(52,211,153,0.16); color: var(--green); border: 1px solid rgba(52,211,153,0.4); }
   .pill-warn { background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.4); }
   .pill-drop { background: rgba(248,113,113,0.18); color: var(--red); border: 1px solid rgba(248,113,113,0.5); }
-  main { padding: 18px 20px; max-width: 1440px; margin: 0 auto; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .pill-rl { background: rgba(167,139,250,0.18); color: var(--purple); border: 1px solid rgba(167,139,250,0.5); }
+  main { padding: 18px 20px; max-width: 1500px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
   .card-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
   .card-val { font-size: 22px; font-weight: 700; margin-top: 6px; color: var(--text); }
   .card-val.cyan { color: var(--cyan); }
   .card-val.green { color: var(--green); }
   .card-val.red { color: var(--red); }
+  .card-val.purple { color: var(--purple); }
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 18px; overflow: hidden; }
   .panel-hdr { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px;
-               border-bottom: 1px solid var(--border); background: #151d2e; font-weight: 700; }
+               border-bottom: 1px solid var(--border); background: #151d2e; font-weight: 700; gap: 10px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #1b2436; white-space: nowrap; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #1b2436; white-space: nowrap; vertical-align: top; }
   th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
   tr:hover td { background: rgba(56,189,248,0.04); }
   button { cursor: pointer; font-family: inherit; font-size: 11px; font-weight: 700; border-radius: 5px;
@@ -41,22 +43,36 @@
   button:hover { border-color: var(--cyan); }
   button.btn-enforce { background: rgba(248,113,113,0.18); color: var(--red); border-color: rgba(248,113,113,0.5); }
   button.btn-audit { background: rgba(52,211,153,0.16); color: var(--green); border-color: rgba(52,211,153,0.4); }
+  button.btn-rl { background: rgba(167,139,250,0.16); color: var(--purple); border-color: rgba(167,139,250,0.5); }
+  input, select { font-family: inherit; font-size: 12px; background: #0b0f17; color: var(--text);
+                  border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px; }
+  input.small { width: 110px; }
   .grid-2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }
   @media (max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } }
   .rules { padding: 12px 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .tag { background: #1b2438; border: 1px solid var(--border); padding: 3px 8px; border-radius: 5px; font-size: 12px; }
+  .tag button { padding: 0 5px; margin-left: 6px; border: none; background: transparent; color: var(--red); }
   .feed { max-height: 360px; overflow-y: auto; }
   .muted { color: var(--muted); }
+  .bars { padding: 10px 14px; }
+  .vmbar { margin-bottom: 12px; }
+  .vmbar-title { font-weight: 700; margin-bottom: 4px; }
+  .bar-row { display: grid; grid-template-columns: 170px 1fr 80px; gap: 8px; align-items: center; margin: 2px 0; }
+  .bar-track { background: #0b0f17; border: 1px solid #1b2436; border-radius: 4px; height: 12px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #a78bfa); }
+  .bar-fill.top { background: linear-gradient(90deg, #fbbf24, #f87171); }
+  #ctl-status { margin-left: 8px; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <span class="brand">virtax-meter v0.2.0</span>
-    <span class="sub">eBPF TCX BPF_F_BEFORE + LPM Trie TCX_DROP + Point-Lineage Billing</span>
+    <span class="brand">virtax-meter v0.3.0</span>
+    <span class="sub">TCX BPF_F_BEFORE + LPM Trie TCX_DROP + Token-Bucket Rate Limit + KVM VM-Exit Profile + SHA-256 Audit Chain</span>
   </div>
   <div>
     <span id="sse-status" class="pill pill-warn">CONNECTING SSE...</span>
+    <span id="chain-status" class="pill pill-warn">AUDIT CHAIN ...</span>
     <button onclick="setMode('*', 'enforce')" style="margin-left:8px">ENFORCE ALL</button>
     <button onclick="setMode('*', 'audit')">AUDIT ALL</button>
   </div>
@@ -66,25 +82,57 @@
     <div class="card"><div class="card-label">Tracked microVMs</div><div id="c-vms" class="card-val cyan">0</div></div>
     <div class="card"><div class="card-label">Total vCPU Time</div><div id="c-vcpu" class="card-val green">0.00 ms</div></div>
     <div class="card"><div class="card-label">Cluster TX / RX</div><div id="c-net" class="card-val">0 B / 0 B</div></div>
-    <div class="card"><div class="card-label">Kernel TCX_DROP</div><div id="c-drops" class="card-val red">0 pkts</div></div>
+    <div class="card"><div class="card-label">Kernel TCX_DROP (policy)</div><div id="c-drops" class="card-val red">0 pkts</div></div>
+    <div class="card"><div class="card-label">Rate-Limit Throttled</div><div id="c-thr" class="card-val purple">0 pkts</div></div>
     <div class="card"><div class="card-label">Egress Flows / Alerts</div><div id="c-flows" class="card-val">0 / 0</div></div>
   </section>
 
   <section class="panel">
     <div class="panel-hdr">
       <span>Point-Lineage &amp; Zero-Double-Count Billing DAG</span>
-      <span class="muted">Live per-microVM eBPF counters + hot-toggle AUDIT &lt;-&gt; ENFORCE</span>
+      <span class="muted">Live per-microVM eBPF counters + hot-toggle AUDIT &lt;-&gt; ENFORCE + token bucket</span>
     </div>
     <div style="overflow-x:auto">
       <table>
         <thead>
           <tr>
             <th>Machine</th><th>Tenant</th><th>Lineage</th><th>Tap / ifindex</th>
-            <th>Epochs</th><th>TX / RX</th><th>vCPU</th><th>TCX_DROP</th><th>Policy Mode</th>
+            <th>Epochs</th><th>TX / RX</th><th>vCPU</th><th>TCX_DROP</th><th>Throttled</th>
+            <th>Rate Limit</th><th>Top VM-Exit</th><th>Policy Mode</th>
           </tr>
         </thead>
         <tbody id="vm-rows"></tbody>
       </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Interactive Kernel Policy Controls (Hot Reload)</span>
+      <span><span class="muted">POST/DELETE /policy/*</span><span id="ctl-status" class="muted"></span></span>
+    </div>
+    <div class="rules">
+      <span class="muted">Machine:</span>
+      <select id="ctl-machine"></select>
+      <button class="btn-audit" onclick="ctlMode('audit')">Set AUDIT</button>
+      <button class="btn-enforce" onclick="ctlMode('enforce')">Set ENFORCE</button>
+    </div>
+    <div class="rules" style="border-top:1px solid #1b2436">
+      <span class="muted">Token-bucket rate limit:</span>
+      <input id="ctl-rate" class="small" type="number" min="0" placeholder="bytes/sec">
+      <input id="ctl-burst" class="small" type="number" min="0" placeholder="burst bytes">
+      <button class="btn-rl" onclick="ctlRate(false)">Apply Limit</button>
+      <button onclick="ctlRate(true)">Clear Limit</button>
+    </div>
+    <div class="rules" style="border-top:1px solid #1b2436">
+      <span class="muted">Denied CIDR:</span>
+      <input id="ctl-cidr" placeholder="169.254.169.254/32">
+      <button onclick="ctlCidr('POST')">Add CIDR</button>
+      <button onclick="ctlCidr('DELETE')">Remove CIDR</button>
+      <span class="muted" style="margin-left:12px">Denied port:</span>
+      <input id="ctl-port" class="small" type="number" min="1" max="65535" placeholder="port">
+      <button onclick="ctlPort('POST')">Add Port</button>
+      <button onclick="ctlPort('DELETE')">Remove Port</button>
     </div>
   </section>
 
@@ -106,38 +154,92 @@
 
     <section class="panel">
       <div class="panel-hdr">
-        <span>Kernel eBPF Policy Maps (Hot-Reloadable)</span>
-        <span class="muted">BPF_MAP_TYPE_LPM_TRIE + Hash</span>
+        <span>KVM VM-Exit Reason Profile (per microVM)</span>
+        <span class="muted">tracepoint/kvm/kvm_exit</span>
       </div>
-      <div class="rules">
-        <span class="muted">Denied CIDRs:</span>
-        <span id="rule-cidrs"></span>
-      </div>
-      <div class="rules" style="border-top:1px solid #1b2436">
-        <span class="muted">Denied Ports:</span>
-        <span id="rule-ports"></span>
-      </div>
-      <div class="rules" style="border-top:1px solid #1b2436">
-        <a href="/metrics" style="color:var(--cyan)">/metrics</a>
-        <a href="/bill" style="color:var(--cyan)">/bill</a>
-        <a href="/policy" style="color:var(--cyan)">/policy</a>
-        <a href="/audit" style="color:var(--cyan)">/audit</a>
-      </div>
+      <div id="kvm-bars" class="bars"><span class="muted">waiting for VM exits...</span></div>
     </section>
   </div>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Kernel eBPF Policy Maps (Hot-Reloadable)</span>
+      <span class="muted">LPM Trie + port hash + per-tap token bucket</span>
+    </div>
+    <div class="rules">
+      <span class="muted">Denied CIDRs:</span>
+      <span id="rule-cidrs"></span>
+    </div>
+    <div class="rules" style="border-top:1px solid #1b2436">
+      <span class="muted">Denied Ports:</span>
+      <span id="rule-ports"></span>
+    </div>
+    <div class="rules" style="border-top:1px solid #1b2436">
+      <span class="muted">SHA-256 audit chain:</span>
+      <span id="chain-info" class="tag">-</span>
+    </div>
+    <div class="rules" style="border-top:1px solid #1b2436">
+      <a href="/metrics" style="color:var(--cyan)">/metrics</a>
+      <a href="/bill" style="color:var(--cyan)">/bill</a>
+      <a href="/policy" style="color:var(--cyan)">/policy</a>
+      <a href="/audit" style="color:var(--cyan)">/audit</a>
+      <a href="/audit/verify" style="color:var(--cyan)">/audit/verify</a>
+    </div>
+  </section>
 </main>
 <script>
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
 function fmtBytes(b) {
+  b = b || 0;
   if (b < 1024) return b + " B";
   if (b < 1048576) return (b / 1024).toFixed(1) + " KiB";
   return (b / 1048576).toFixed(2) + " MiB";
 }
-async function setMode(machineId, mode) {
-  await fetch("/policy/mode", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ machine_id: machineId, mode: mode })
-  });
+async function api(method, path, body) {
+  const st = document.getElementById("ctl-status");
+  try {
+    const r = await fetch(path, { method: method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    const txt = await r.text();
+    st.textContent = method + " " + path + " -> " + r.status + (r.ok ? "" : " " + txt.trim());
+    st.style.color = r.ok ? "var(--green)" : "var(--red)";
+  } catch (e) {
+    st.textContent = method + " " + path + " failed: " + e;
+    st.style.color = "var(--red)";
+  }
+}
+function setMode(machineId, mode) { return api("POST", "/policy/mode", { machine_id: machineId, mode: mode }); }
+function selectedMachine() { return document.getElementById("ctl-machine").value; }
+function ctlMode(mode) { const m = selectedMachine(); if (m) setMode(m, mode); }
+function ctlRate(clear) {
+  const m = selectedMachine();
+  if (!m) return;
+  if (clear) return api("DELETE", "/policy/ratelimit", { machine_id: m });
+  const rate = parseInt(document.getElementById("ctl-rate").value || "0", 10);
+  const burst = parseInt(document.getElementById("ctl-burst").value || "0", 10);
+  return api("POST", "/policy/ratelimit", { machine_id: m, rate_bytes_per_sec: rate, burst_bytes: burst });
+}
+function ctlCidr(method) {
+  const c = document.getElementById("ctl-cidr").value.trim();
+  if (c) api(method, "/policy/cidr", { cidr: c });
+}
+function ctlPort(method) {
+  const p = parseInt(document.getElementById("ctl-port").value || "0", 10);
+  if (p > 0) api(method, "/policy/port", { port: p });
+}
+function syncMachineSelect(machines) {
+  const sel = document.getElementById("ctl-machine");
+  const cur = sel.value;
+  const ids = machines.map(m => m.machine_id);
+  const opts = ['<option value="*">* (all machines)</option>'].concat(machines.map(m =>
+    '<option value="' + esc(m.machine_id) + '">' + esc(m.name) + " (" + esc(m.machine_id.slice(0, 12)) + ")</option>"));
+  const key = ids.join(",");
+  if (sel.dataset.key !== key) {
+    sel.innerHTML = opts.join("");
+    sel.dataset.key = key;
+    if (cur && (cur === "*" || ids.includes(cur))) sel.value = cur;
+  }
 }
 function render(data) {
   const t = data.cluster_totals;
@@ -145,49 +247,83 @@ function render(data) {
   document.getElementById("c-vcpu").textContent = (t.vcpu_ns / 1e6).toFixed(2) + " ms";
   document.getElementById("c-net").textContent = fmtBytes(t.tx_bytes) + " / " + fmtBytes(t.rx_bytes);
   document.getElementById("c-drops").textContent = t.tx_dropped_packets + " pkts (" + fmtBytes(t.tx_dropped_bytes) + ")";
+  document.getElementById("c-thr").textContent = (t.tx_throttled_packets || 0) + " pkts (" + fmtBytes(t.tx_throttled_bytes) + ")";
   document.getElementById("c-flows").textContent = t.egress_flows + " / " + t.egress_anomalies;
+  syncMachineSelect(data.machines);
 
-  const vmBody = document.getElementById("vm-rows");
-  vmBody.innerHTML = data.machines.map(m => {
+  document.getElementById("vm-rows").innerHTML = data.machines.map(m => {
     const lin = m.parent_machine_id
-      ? "fork(" + m.parent_machine_id.slice(0, 10) + " via " + (m.source_point_id || "?") + ")"
+      ? "fork(" + esc(m.parent_machine_id.slice(0, 10)) + " via " + esc(m.source_point_id || "?") + ")"
       : "root";
     const isEnf = m.mode === "enforce";
     const nextMode = isEnf ? "audit" : "enforce";
+    const rl = m.rate_limit || { rate_bytes_per_sec: 0, burst_bytes: 0 };
+    const rlTxt = rl.rate_bytes_per_sec > 0
+      ? "<span class='pill pill-rl'>" + fmtBytes(rl.rate_bytes_per_sec) + "/s</span><br><span class='muted'>burst " + fmtBytes(rl.burst_bytes) + "</span>"
+      : "<span class='muted'>unlimited</span>";
+    const top = (m.kvm_exit_top3 || [])[0];
+    const thr = m.totals.tx_throttled_packets || 0;
     return "<tr>"
-      + "<td><strong>" + m.name + "</strong><br><span class='muted'>" + m.machine_id + "</span></td>"
-      + "<td>" + m.tenant + "</td>"
+      + "<td><strong>" + esc(m.name) + "</strong><br><span class='muted'>" + esc(m.machine_id) + "</span></td>"
+      + "<td>" + esc(m.tenant) + "</td>"
       + "<td>" + lin + "</td>"
-      + "<td>" + m.tap_name + " <span class='muted'>#" + (m.tap_ifindex || "-") + "</span></td>"
+      + "<td>" + esc(m.tap_name) + " <span class='muted'>#" + (m.tap_ifindex || "-") + "</span></td>"
       + "<td>" + m.epoch_count + "</td>"
       + "<td>" + fmtBytes(m.totals.tx_bytes) + " / " + fmtBytes(m.totals.rx_bytes) + "</td>"
       + "<td>" + (m.totals.vcpu_ns / 1e6).toFixed(2) + " ms</td>"
       + "<td>" + (m.totals.tx_dropped_packets > 0 ? "<span class='pill pill-drop'>" + m.totals.tx_dropped_packets + " pkts</span>" : "<span class='muted'>0</span>") + "</td>"
-      + "<td><button class='" + (isEnf ? "btn-enforce" : "btn-audit") + "' onclick=\"setMode('" + m.machine_id + "','" + nextMode + "')\">"
+      + "<td>" + (thr > 0 ? "<span class='pill pill-rl'>" + thr + " pkts</span>" : "<span class='muted'>0</span>") + "</td>"
+      + "<td>" + rlTxt + "</td>"
+      + "<td>" + (top ? esc(top.label) + " <span class='muted'>" + top.count + "</span>" : "<span class='muted'>-</span>") + "</td>"
+      + "<td><button class='" + (isEnf ? "btn-enforce" : "btn-audit") + "' data-mid='" + esc(m.machine_id) + "' data-mode='" + nextMode + "' onclick=\"setMode(this.dataset.mid, this.dataset.mode)\">"
       + (isEnf ? "ENFORCE (switch to AUDIT)" : "AUDIT (switch to ENFORCE)") + "</button></td>"
       + "</tr>";
   }).join("");
 
-  const auditBody = document.getElementById("audit-rows");
-  auditBody.innerHTML = (data.recent_audit || []).slice().reverse().slice(0, 30).map(ev => {
+  document.getElementById("audit-rows").innerHTML = (data.recent_audit || []).slice().reverse().slice(0, 30).map(ev => {
+    const reasons = ev.policy_reason || [];
     const badge = ev.enforced
-      ? "<span class='pill pill-drop'>TCX_DROP</span>"
+      ? (reasons.includes("RATE_LIMITED") ? "<span class='pill pill-rl'>THROTTLED</span>" : "<span class='pill pill-drop'>TCX_DROP</span>")
       : (ev.anomalies && ev.anomalies.length > 0
           ? "<span class='pill pill-warn'>AUDIT</span>"
           : "<span class='pill pill-ok'>ALLOW</span>");
     const host = ev.tls_sni ? ("SNI: " + ev.tls_sni) : (ev.dns_qname ? ("DNS: " + ev.dns_qname) : "-");
-    const reason = (ev.policy_reason && ev.policy_reason.length) ? ev.policy_reason.join(",") : "-";
+    const reason = reasons.length ? reasons.join(",") : "-";
     return "<tr>"
       + "<td>" + badge + "</td>"
-      + "<td>" + ev.machine_id.slice(0, 12) + "</td>"
-      + "<td>" + ev.proto + " " + ev.dst_ip + ":" + ev.dst_port + "</td>"
-      + "<td>" + host + "</td>"
-      + "<td>" + reason + "</td>"
+      + "<td>" + esc(ev.machine_id.slice(0, 12)) + "</td>"
+      + "<td>" + esc(ev.proto + " " + ev.dst_ip + ":" + ev.dst_port) + "</td>"
+      + "<td>" + esc(host) + "</td>"
+      + "<td>" + esc(reason) + "</td>"
       + "</tr>";
   }).join("");
 
-  document.getElementById("rule-cidrs").innerHTML = (data.policy.denied_cidrs || []).map(c => "<span class='tag'>" + c + "</span>").join(" ");
-  document.getElementById("rule-ports").innerHTML = (data.policy.denied_ports || []).map(p => "<span class='tag'>port/" + p + "</span>").join(" ");
+  const bars = data.machines.map(m => {
+    const rs = (m.kvm_exit_reasons || []).slice(0, 6);
+    if (!rs.length) return "<div class='vmbar'><div class='vmbar-title'>" + esc(m.name) + "</div><span class='muted'>no VM exits sampled</span></div>";
+    const max = rs[0].count || 1;
+    const total = (m.kvm_exit_reasons || []).reduce((a, r) => a + r.count, 0);
+    return "<div class='vmbar'><div class='vmbar-title'>" + esc(m.name) + " <span class='muted'>total exits " + total + "</span></div>"
+      + rs.map((r, i) => "<div class='bar-row'><span>" + esc(r.label) + " <span class='muted'>#" + r.reason + "</span></span>"
+        + "<div class='bar-track'><div class='bar-fill" + (i === 0 ? " top" : "") + "' style='width:" + Math.max(1, Math.round(100 * r.count / max)) + "%'></div></div>"
+        + "<span>" + r.count + " <span class='muted'>" + (total ? (100 * r.count / total).toFixed(1) : "0") + "%</span></span></div>").join("")
+      + "</div>";
+  }).join("");
+  document.getElementById("kvm-bars").innerHTML = bars || "<span class='muted'>waiting for microVMs...</span>";
+
+  const pol = data.policy || {};
+  document.getElementById("rule-cidrs").innerHTML = (pol.denied_cidrs || []).map(c =>
+    "<span class='tag'>" + esc(c) + "<button title='remove' data-cidr='" + esc(c) + "' onclick=\"api('DELETE','/policy/cidr',{cidr:this.dataset.cidr})\">x</button></span>").join(" ");
+  document.getElementById("rule-ports").innerHTML = (pol.denied_ports || []).map(p =>
+    "<span class='tag'>port/" + esc(p) + "<button title='remove' onclick=\"api('DELETE','/policy/port',{port:" + Number(p) + "})\">x</button></span>").join(" ");
+
+  const ch = data.audit_chain;
+  if (ch) {
+    document.getElementById("chain-info").textContent = ch.records + " records, head=" + ch.head.slice(0, 16) + " (" + ch.algorithm + ")";
+    const cs = document.getElementById("chain-status");
+    cs.textContent = "CHAIN " + ch.records + " REC";
+    cs.className = "pill pill-ok";
+  }
 }
 
 const es = new EventSource("/events");
@@ -204,6 +340,6 @@ es.onerror = () => {
 es.onmessage = (e) => {
   try { render(JSON.parse(e.data)); } catch (_) {}
 };
-<\/script>
+</script>
 </body>
 </html>

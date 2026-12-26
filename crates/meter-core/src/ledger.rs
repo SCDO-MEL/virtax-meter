@@ -1,7 +1,8 @@
 use crate::model::{
-    EpochTrigger, MachineIdentity, PolicyMode, RawSample, ResourceCounters, SealReason,
-    TenantBillingSummary, UsageEpoch,
+    EpochTrigger, KvmExitReasonCount, MachineIdentity, PolicyMode, RateLimit, RawSample,
+    ResourceCounters, SealReason, TenantBillingSummary, UsageEpoch,
 };
+use meter_common::kvm_exit_reason_label;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -27,6 +28,8 @@ struct PointRecord {
 struct MachineLedger {
     identity: MachineIdentity,
     policy_mode: PolicyMode,
+    rate_limit: RateLimit,
+    kvm_exit_reasons: BTreeMap<u32, u64>,
     epochs: Vec<UsageEpoch>,
     active_epoch_idx: Option<usize>,
     next_epoch_id: u64,
@@ -37,6 +40,8 @@ impl MachineLedger {
         Self {
             identity,
             policy_mode,
+            rate_limit: RateLimit::default(),
+            kvm_exit_reasons: BTreeMap::new(),
             epochs: Vec::new(),
             active_epoch_idx: None,
             next_epoch_id: 0,
@@ -146,6 +151,70 @@ impl LineageLedger {
         updated
     }
 
+    /// Set (or with rate 0 clear) the per-microVM token-bucket rate limit.
+    /// Returns the machine's current tap ifindex (if attached) so the caller can program the kernel map.
+    pub fn set_rate_limit(
+        &mut self,
+        machine_id: &str,
+        limit: RateLimit,
+    ) -> Result<Option<u32>, LedgerError> {
+        let m = self
+            .machines
+            .get_mut(machine_id)
+            .ok_or_else(|| LedgerError::UnknownMachine(machine_id.to_owned()))?;
+        m.rate_limit = if limit.is_limited() {
+            RateLimit::new(limit.rate_bytes_per_sec, limit.burst_bytes)
+        } else {
+            RateLimit::default()
+        };
+        Ok(m.identity.tap_ifindex)
+    }
+
+    pub fn rate_limit(&self, machine_id: &str) -> RateLimit {
+        self.machines
+            .get(machine_id)
+            .map(|m| m.rate_limit)
+            .unwrap_or_default()
+    }
+
+    /// Replace the latest per-reason KVM VM-exit profile for a machine.
+    pub fn set_kvm_exit_reasons(
+        &mut self,
+        machine_id: &str,
+        reasons: &[(u32, u64)],
+    ) -> Result<(), LedgerError> {
+        let m = self
+            .machines
+            .get_mut(machine_id)
+            .ok_or_else(|| LedgerError::UnknownMachine(machine_id.to_owned()))?;
+        m.kvm_exit_reasons = reasons.iter().copied().filter(|&(_, c)| c > 0).collect();
+        Ok(())
+    }
+
+    /// All KVM VM-exit reasons for a machine, sorted by count descending (ties: reason ascending).
+    pub fn kvm_exit_reasons(&self, machine_id: &str) -> Vec<KvmExitReasonCount> {
+        let Some(m) = self.machines.get(machine_id) else {
+            return Vec::new();
+        };
+        let mut v: Vec<KvmExitReasonCount> = m
+            .kvm_exit_reasons
+            .iter()
+            .map(|(&reason, &count)| KvmExitReasonCount {
+                reason,
+                label: kvm_exit_reason_label(reason),
+                count,
+            })
+            .collect();
+        v.sort_by(|a, b| b.count.cmp(&a.count).then(a.reason.cmp(&b.reason)));
+        v
+    }
+
+    pub fn top_kvm_exit_reasons(&self, machine_id: &str, n: usize) -> Vec<KvmExitReasonCount> {
+        let mut v = self.kvm_exit_reasons(machine_id);
+        v.truncate(n);
+        v
+    }
+
     pub fn policy_mode(&self, machine_id: &str) -> PolicyMode {
         self.machines
             .get(machine_id)
@@ -192,6 +261,8 @@ impl LineageLedger {
                 rx_packets: sample.rx_packets,
                 tx_dropped_packets: sample.tx_dropped_packets,
                 tx_dropped_bytes: sample.tx_dropped_bytes,
+                tx_throttled_packets: sample.tx_throttled_packets,
+                tx_throttled_bytes: sample.tx_throttled_bytes,
                 vcpu_ns: sample.vcpu_ns,
                 vm_exits: sample.vm_exits,
                 egress_flows: 0,
@@ -204,6 +275,8 @@ impl LineageLedger {
                 rx_packets: sample.rx_packets,
                 tx_dropped_packets: sample.tx_dropped_packets,
                 tx_dropped_bytes: sample.tx_dropped_bytes,
+                tx_throttled_packets: sample.tx_throttled_packets,
+                tx_throttled_bytes: sample.tx_throttled_bytes,
                 vcpu_ns: sample.vcpu_ns.saturating_sub(prev.vcpu_ns),
                 vm_exits: sample.vm_exits.saturating_sub(prev.vm_exits),
                 egress_flows: 0,
@@ -216,6 +289,8 @@ impl LineageLedger {
                 rx_packets: delta_or_reset(prev.rx_packets, sample.rx_packets),
                 tx_dropped_packets: delta_or_reset(prev.tx_dropped_packets, sample.tx_dropped_packets),
                 tx_dropped_bytes: delta_or_reset(prev.tx_dropped_bytes, sample.tx_dropped_bytes),
+                tx_throttled_packets: delta_or_reset(prev.tx_throttled_packets, sample.tx_throttled_packets),
+                tx_throttled_bytes: delta_or_reset(prev.tx_throttled_bytes, sample.tx_throttled_bytes),
                 vcpu_ns: delta_or_reset(prev.vcpu_ns, sample.vcpu_ns),
                 vm_exits: delta_or_reset(prev.vm_exits, sample.vm_exits),
                 egress_flows: 0,
@@ -309,7 +384,14 @@ impl LineageLedger {
         if let Some(ifindex) = identity.tap_ifindex {
             self.ifindex_to_machine.insert(ifindex, machine_id.clone());
         }
+        let inherited_limit = identity
+            .parent_machine_id
+            .as_deref()
+            .and_then(|p| self.machines.get(p))
+            .map(|m| m.rate_limit)
+            .unwrap_or_default();
         let mut entry = MachineLedger::new(identity, inherited_mode);
+        entry.rate_limit = inherited_limit;
         let epoch_id = entry
             .open_epoch(
                 EpochTrigger::ForkFromPoint,

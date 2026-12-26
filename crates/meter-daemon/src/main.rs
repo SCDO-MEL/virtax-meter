@@ -1,12 +1,13 @@
 mod bpf_ffi;
 
 use bpf_ffi::LiveBpf;
+use meter_common::sha256::{resume_audit_chain, seal_audit_record, verify_audit_log};
 use meter_common::{
-    EgressEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT, virtax_tap_name,
+    EgressEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT, REASON_RATE_LIMITED, virtax_tap_name,
 };
 use meter_core::ledger::LineageLedger;
 use meter_core::metrics::{render_billing_tree, render_prometheus};
-use meter_core::model::{EgressAuditRecord, MachineIdentity, PolicyMode, RawSample};
+use meter_core::model::{EgressAuditRecord, MachineIdentity, PolicyMode, RateLimit, RawSample};
 use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
 use meter_services::{GuestHook, handle_guest_hook};
 use serde_json::{Value, json};
@@ -30,6 +31,10 @@ struct DaemonState {
     known_points: BTreeSet<String>,
     machine_phases: BTreeMap<String, String>,
     attached_ifindexes: BTreeMap<String, u32>,
+    /// Next sequence number and current head hash of the SHA-256 hash-chained audit log.
+    audit_next_seq: u64,
+    audit_head_hash: String,
+    audit_records: u64,
 }
 
 fn now_ms() -> u64 {
@@ -124,6 +129,9 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
     if (ev.policy_reason & REASON_DENIED_PORT) != 0 {
         policy_reason.push("DENIED_PORT".to_owned());
     }
+    if (ev.policy_reason & REASON_RATE_LIMITED) != 0 {
+        policy_reason.push("RATE_LIMITED".to_owned());
+    }
     let enforced = ev.enforced != 0;
 
     let anomalies = st.policy.evaluate(
@@ -158,7 +166,27 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
         anomalies,
     };
 
-    if let Ok(line) = serde_json::to_string(&rec) {
+    append_chained_audit(&mut st, &rec);
+    st.recent_audit.push_back(rec);
+    while st.recent_audit.len() > 200 {
+        st.recent_audit.pop_front();
+    }
+}
+
+/// Append one JSON record to the hash-chained audit log, sealing it with
+/// `seq` / `prev_hash` / `hash`. Returns the sealed record.
+fn append_chained_audit(st: &mut DaemonState, rec: &EgressAuditRecord) -> Value {
+    let mut value = serde_json::to_value(rec).unwrap_or(Value::Null);
+    let seq = st.audit_next_seq;
+    match seal_audit_record(&mut value, seq, &st.audit_head_hash.clone()) {
+        Ok(head) => {
+            st.audit_next_seq = seq + 1;
+            st.audit_head_hash = head;
+            st.audit_records += 1;
+        }
+        Err(e) => eprintln!("[virtax-meter] audit chain seal failed: {e}"),
+    }
+    if let Ok(line) = serde_json::to_string(&value) {
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -167,10 +195,28 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
             let _ = writeln!(f, "{line}");
         }
     }
-    st.recent_audit.push_back(rec);
-    while st.recent_audit.len() > 200 {
-        st.recent_audit.pop_front();
+    value
+}
+
+/// Apply the machine's stored policy mode and token-bucket rate limit to a tap ifindex.
+/// Called on every fresh attach, including Point-clone creation and Hibernate/Wake rebind.
+fn apply_machine_kernel_policy(bpf: &LiveBpf, st: &DaemonState, mid: &str, ifindex: u32) {
+    let mode = st.ledger.policy_mode(mid);
+    let _ = bpf.set_policy_mode(ifindex, mode.as_u32());
+    let rl = st.ledger.rate_limit(mid);
+    if rl.is_limited() {
+        if let Err(e) = bpf.set_ratelimit(ifindex, rl.rate_bytes_per_sec, rl.burst_bytes) {
+            eprintln!("[virtax-meter] warning: failed to program rate limit for {mid} on ifindex {ifindex}: {e}");
+        }
+    } else {
+        bpf.clear_ratelimit(ifindex);
     }
+}
+
+fn detach_machine_tap(bpf: &LiveBpf, ifindex: u32) {
+    bpf.clear_policy_mode(ifindex);
+    bpf.clear_ratelimit(ifindex);
+    bpf.detach_tap(ifindex);
 }
 
 fn build_policy_json(st: &DaemonState) -> Value {
@@ -186,6 +232,7 @@ fn build_policy_json(st: &DaemonState) -> Value {
                 "tap_name": id.tap_name,
                 "tap_ifindex": id.tap_ifindex,
                 "mode": mode.as_str(),
+                "rate_limit": st.ledger.rate_limit(&id.machine_id),
             })
         })
         .collect();
@@ -214,6 +261,9 @@ fn build_snapshot_json(st: &DaemonState) -> Value {
                 "parent_machine_id": id.parent_machine_id,
                 "source_point_id": id.source_point_id,
                 "mode": st.ledger.policy_mode(&id.machine_id).as_str(),
+                "rate_limit": st.ledger.rate_limit(&id.machine_id),
+                "kvm_exit_reasons": st.ledger.kvm_exit_reasons(&id.machine_id),
+                "kvm_exit_top3": st.ledger.top_kvm_exit_reasons(&id.machine_id, 3),
                 "epoch_count": epochs.len(),
                 "totals": totals,
             })
@@ -230,6 +280,12 @@ fn build_snapshot_json(st: &DaemonState) -> Value {
             "denied_ports": st.policy.denied_ports,
         },
         "recent_audit": st.recent_audit,
+        "audit_chain": {
+            "algorithm": "sha256",
+            "records": st.audit_records,
+            "head": st.audit_head_hash,
+            "path": st.audit_log_path,
+        },
     })
 }
 
@@ -473,10 +529,104 @@ fn handle_http_client(
                 ),
             }
         }
+        ("POST", "/policy/ratelimit") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed {
+                Ok(v) => {
+                    let mid = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                    let rate = v.get("rate_bytes_per_sec").and_then(|x| x.as_u64());
+                    let burst = v.get("burst_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    match (mid.is_empty(), rate) {
+                        (false, Some(rate)) => {
+                            let mut st = state.lock().unwrap();
+                            match st.ledger.set_rate_limit(&mid, RateLimit::new(rate, burst)) {
+                                Ok(ifx_opt) => {
+                                    let ifx = st.attached_ifindexes.get(&mid).copied().or(ifx_opt);
+                                    if let Some(ifindex) = ifx {
+                                        apply_machine_kernel_policy(&bpf, &st, &mid, ifindex);
+                                    }
+                                    let rl = st.ledger.rate_limit(&mid);
+                                    eprintln!(
+                                        "[virtax-meter] rate limit updated: {mid} -> {} B/s burst {} B (ifindex={ifx:?})",
+                                        rl.rate_bytes_per_sec, rl.burst_bytes
+                                    );
+                                    ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                                }
+                                Err(e) => (
+                                    "404 Not Found",
+                                    "application/json",
+                                    json!({"error": e.to_string()}).to_string() + "\n",
+                                ),
+                            }
+                        }
+                        _ => (
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":"machine_id and u64 rate_bytes_per_sec are required"}"#.to_owned() + "\n",
+                        ),
+                    }
+                }
+                Err(e) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": format!("invalid json: {e}")}).to_string() + "\n",
+                ),
+            }
+        }
+        ("DELETE", "/policy/ratelimit") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed.ok().and_then(|v| v.get("machine_id").and_then(|x| x.as_str()).map(str::to_owned)) {
+                Some(mid) => {
+                    let mut st = state.lock().unwrap();
+                    match st.ledger.set_rate_limit(&mid, RateLimit::default()) {
+                        Ok(ifx_opt) => {
+                            let ifx = st.attached_ifindexes.get(&mid).copied().or(ifx_opt);
+                            if let Some(ifindex) = ifx {
+                                bpf.clear_ratelimit(ifindex);
+                            }
+                            eprintln!("[virtax-meter] rate limit cleared: {mid}");
+                            ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                        }
+                        Err(e) => (
+                            "404 Not Found",
+                            "application/json",
+                            json!({"error": e.to_string()}).to_string() + "\n",
+                        ),
+                    }
+                }
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing machine_id field"}"#.to_owned() + "\n",
+                ),
+            }
+        }
+        ("GET", "/audit/verify") => {
+            let path = state.lock().unwrap().audit_log_path.clone();
+            match fs::read_to_string(&path) {
+                Ok(contents) => match verify_audit_log(&contents) {
+                    Ok(r) => (
+                        "200 OK",
+                        "application/json",
+                        json!({"ok": true, "records": r.records, "head": r.head}).to_string() + "\n",
+                    ),
+                    Err((line, why)) => (
+                        "409 Conflict",
+                        "application/json",
+                        json!({"ok": false, "line": line, "error": why}).to_string() + "\n",
+                    ),
+                },
+                Err(_) => (
+                    "200 OK",
+                    "application/json",
+                    json!({"ok": true, "records": 0, "head": meter_common::sha256::AUDIT_GENESIS_HASH}).to_string() + "\n",
+                ),
+            }
+        }
         ("GET", "/health") => (
             "200 OK",
             "application/json",
-            r#"{"status":"ok","version":"0.2.0"}"#.to_owned() + "\n",
+            r#"{"status":"ok","version":"0.3.0"}"#.to_owned() + "\n",
         ),
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
     };
@@ -542,6 +692,8 @@ fn reconcile_once(
                                 rx_packets: tc.rx_packets,
                                 tx_dropped_packets: tc.tx_dropped_packets,
                                 tx_dropped_bytes: tc.tx_dropped_bytes,
+                                tx_throttled_packets: tc.tx_throttled_packets,
+                                tx_throttled_bytes: tc.tx_throttled_bytes,
                                 vcpu_ns: kc.vcpu_run_ns,
                                 vm_exits: kc.vm_exits,
                                 sampled_at_ms: ts,
@@ -641,8 +793,7 @@ fn reconcile_once(
             match (prev_phase.as_deref(), phase.as_str()) {
                 (Some("running"), "hibernated") | (Some("hibernating"), "hibernated") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
-                        bpf.clear_policy_mode(old_ifx);
-                        bpf.detach_tap(old_ifx);
+                        detach_machine_tap(&bpf, old_ifx);
                     }
                     let _ = st.ledger.on_hibernate(mid, None, ts);
                     eprintln!("[virtax-meter] machine {mid} HIBERNATED -> sealed epoch");
@@ -653,8 +804,7 @@ fn reconcile_once(
                 }
                 (Some("running"), "stopped") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
-                        bpf.clear_policy_mode(old_ifx);
-                        bpf.detach_tap(old_ifx);
+                        detach_machine_tap(&bpf, old_ifx);
                     }
                     let _ = st.ledger.on_stop(mid, None, ts);
                     eprintln!("[virtax-meter] machine {mid} STOPPED -> sealed epoch");
@@ -670,17 +820,17 @@ fn reconcile_once(
                 let already = st.attached_ifindexes.get(mid).copied();
                 if already != Some(ifx) {
                     if let Some(old) = already {
-                        bpf.clear_policy_mode(old);
-                        bpf.detach_tap(old);
+                        detach_machine_tap(&bpf, old);
                     }
                     match bpf.attach_tap(ifx) {
                         Ok(()) => {
+                            apply_machine_kernel_policy(&bpf, &st, mid, ifx);
                             let mode = st.ledger.policy_mode(mid);
-                            let _ = bpf.set_policy_mode(ifx, mode.as_u32());
+                            let rl = st.ledger.rate_limit(mid);
                             st.attached_ifindexes.insert(mid.to_owned(), ifx);
                             eprintln!(
-                                "[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid} [mode={}]",
-                                mode.as_str()
+                                "[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid} [mode={} rate_limit={} B/s burst={} B]",
+                                mode.as_str(), rl.rate_bytes_per_sec, rl.burst_bytes
                             );
                         }
                         Err(e) => {
@@ -691,7 +841,14 @@ fn reconcile_once(
 
                 // Sample live eBPF tap + KVM vCPU counters
                 let tc = bpf.read_tap(ifx).unwrap_or_default();
+                let vmm_pid = vmm_pid.or_else(|| st.ledger.machine_identity(mid).and_then(|i| i.vmm_pid));
                 let kc = vmm_pid.and_then(|p| bpf.read_kvm(p)).unwrap_or_default();
+                if let Some(p) = vmm_pid {
+                    let reasons = bpf.read_kvm_exits(p);
+                    if !reasons.is_empty() {
+                        let _ = st.ledger.set_kvm_exit_reasons(mid, &reasons);
+                    }
+                }
                 let _ = st.ledger.record_sample(
                     mid,
                     RawSample {
@@ -702,6 +859,8 @@ fn reconcile_once(
                         rx_packets: tc.rx_packets,
                         tx_dropped_packets: tc.tx_dropped_packets,
                         tx_dropped_bytes: tc.tx_dropped_bytes,
+                        tx_throttled_packets: tc.tx_throttled_packets,
+                        tx_throttled_bytes: tc.tx_throttled_bytes,
                         vcpu_ns: kc.vcpu_run_ns,
                         vm_exits: kc.vm_exits,
                         sampled_at_ms: ts,
@@ -734,6 +893,14 @@ fn run_live_daemon(args: &[String]) {
     }
 
     let policy = EgressPolicy::default();
+    let (audit_next_seq, audit_head_hash, audit_records) = match fs::read_to_string(&audit_log) {
+        Ok(existing) => {
+            let (seq, head) = resume_audit_chain(&existing);
+            let n = existing.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+            (seq, head, n)
+        }
+        Err(_) => (1, meter_common::sha256::AUDIT_GENESIS_HASH.to_owned(), 0),
+    };
     let state = Arc::new(Mutex::new(DaemonState {
         ledger: LineageLedger::with_default_policy_mode(default_mode),
         policy: policy.clone(),
@@ -742,6 +909,9 @@ fn run_live_daemon(args: &[String]) {
         known_points: BTreeSet::new(),
         machine_phases: BTreeMap::new(),
         attached_ifindexes: BTreeMap::new(),
+        audit_next_seq,
+        audit_head_hash,
+        audit_records,
     }));
 
     // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
@@ -749,7 +919,7 @@ fn run_live_daemon(args: &[String]) {
     let bpf = Arc::new(LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object"));
     sync_policy_maps_initial(&bpf, &policy);
     eprintln!(
-        "[virtax-meter] v0.2.0 loaded eBPF {bpf_obj} + KVM tracepoints + LPM Trie policy (default_mode={})",
+        "[virtax-meter] v0.3.0 loaded eBPF {bpf_obj} + KVM tracepoints + LPM Trie policy + token-bucket rate limiter (default_mode={})",
         default_mode.as_str()
     );
 
@@ -757,7 +927,7 @@ fn run_live_daemon(args: &[String]) {
     let http_state = Arc::clone(&state);
     let http_bpf = Arc::clone(&bpf);
     let listener = TcpListener::bind(&listen).expect("bind HTTP server");
-    eprintln!("[virtax-meter] HTTP console & API listening on http://{listen} (/, /events, /policy, /metrics, /bill, /audit)");
+    eprintln!("[virtax-meter] HTTP console & API listening on http://{listen} (/, /events, /policy, /policy/ratelimit, /metrics, /bill, /audit, /audit/verify)");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&http_state);
@@ -847,9 +1017,32 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+        "verify-audit" => {
+            let Some(path) = args.get(2) else {
+                eprintln!("usage: virtax-meter verify-audit <path>");
+                std::process::exit(2);
+            };
+            let contents = match fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("FAIL: cannot read {path}: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match verify_audit_log(&contents) {
+                Ok(r) => {
+                    let short: String = r.head.chars().take(16).collect();
+                    println!("OK: verified {} records (head={short})", r.records);
+                }
+                Err((line, why)) => {
+                    eprintln!("FAIL: audit chain broken at line {line}: {why}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "guest-hook" => run_guest_hook_cmd(&args[2..]),
         _ => {
-            eprintln!("virtax-meter v0.2.0 commands: run | bill | audit | watch | guest-hook");
+            eprintln!("virtax-meter v0.3.0 commands: run | bill | audit | watch | verify-audit <path> | guest-hook");
             std::process::exit(1);
         }
     }

@@ -6,7 +6,8 @@ license.workspace = true
 
 [dependencies]
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [features]
 default = ["std"]
-std = ["dep:serde"]
+std = ["dep:serde", "dep:serde_json"]

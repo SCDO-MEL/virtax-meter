@@ -1,4 +1,4 @@
-use meter_common::{EgressEventRaw, KvmCounters, LpmIpv4Key, TapCounters};
+use meter_common::{EgressEventRaw, KvmCounters, KvmExitStat, LpmIpv4Key, TapCounters};
 use std::ffi::{CString, c_char, c_void};
 
 #[repr(C)]
@@ -24,6 +24,19 @@ unsafe extern "C" {
     pub fn meter_bpf_del_deny_cidr(ctx: *mut MeterBpfCtx, ipv4_be: u32, prefixlen: u32) -> i32;
     pub fn meter_bpf_add_deny_port(ctx: *mut MeterBpfCtx, dst_port: u16) -> i32;
     pub fn meter_bpf_del_deny_port(ctx: *mut MeterBpfCtx, dst_port: u16) -> i32;
+    pub fn meter_bpf_set_ratelimit(
+        ctx: *mut MeterBpfCtx,
+        ifindex: u32,
+        rate_bytes_per_sec: u64,
+        burst_bytes: u64,
+    ) -> i32;
+    pub fn meter_bpf_clear_ratelimit(ctx: *mut MeterBpfCtx, ifindex: u32) -> i32;
+    pub fn meter_bpf_read_kvm_exits(
+        ctx: *mut MeterBpfCtx,
+        tgid: u32,
+        out: *mut KvmExitStat,
+        max_out: i32,
+    ) -> i32;
     pub fn meter_bpf_poll_ringbuf(ctx: *mut MeterBpfCtx, timeout_ms: i32) -> i32;
     pub fn meter_bpf_close(ctx: *mut MeterBpfCtx);
 }
@@ -98,6 +111,32 @@ impl LiveBpf {
     pub fn del_deny_port(&self, port: u16) -> Result<(), i32> {
         let rc = unsafe { meter_bpf_del_deny_port(self.ptr, port) };
         if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    /// Install (or, with rate 0, remove) the per-tap token bucket in `policy_ratelimit_map`.
+    pub fn set_ratelimit(&self, ifindex: u32, rate_bytes_per_sec: u64, burst_bytes: u64) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_set_ratelimit(self.ptr, ifindex, rate_bytes_per_sec, burst_bytes) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn clear_ratelimit(&self, ifindex: u32) {
+        unsafe {
+            let _ = meter_bpf_clear_ratelimit(self.ptr, ifindex);
+        }
+    }
+
+    /// Read the aggregated per-reason KVM VM-exit profile for a VMM TGID as `(reason, count)` pairs.
+    pub fn read_kvm_exits(&self, tgid: u32) -> Vec<(u32, u64)> {
+        const MAX_REASONS: usize = 256;
+        let mut buf = [KvmExitStat::default(); MAX_REASONS];
+        let n = unsafe { meter_bpf_read_kvm_exits(self.ptr, tgid, buf.as_mut_ptr(), MAX_REASONS as i32) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        buf[..(n as usize).min(MAX_REASONS)]
+            .iter()
+            .map(|s| (s.reason, s.count))
+            .collect()
     }
 
     pub fn poll_ringbuf(&self, timeout_ms: i32) -> i32 {
