@@ -38,7 +38,7 @@ PREV_BPF_STATS=$(sysctl -n kernel.bpf_stats_enabled 2>/dev/null || echo 0)
 
 cleanup_all() {
   set +e
-  SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=$PREV_BPF_STATS" >/dev/null 2>&1 || true
+  SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=0" >/dev/null 2>&1 || true
   for mid in "$C2" "$C1" "$BASE_ID"; do
     [ -n "$mid" ] && vx machine stop "$mid" >/dev/null 2>&1 || true; sleep 2; vx machine remove "$mid" --disks >/dev/null 2>&1 || true
   done
@@ -54,7 +54,11 @@ clear
 banner "virtax-meter v0.2.0 | eBPF TCX_DROP Enforcement, Lineage Billing & Web Console"
 echo -e "Host Kernel : $(uname -r) ($(uname -m)) | CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
 echo -e "Virtax CLI  : $(vx version)"
-SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=1" >/dev/null
+step "Enable kernel BPF runtime stats BEFORE starting virtax-meter:"
+echo "$ sudo sysctl -w kernel.bpf_stats_enabled=1"
+SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=1"
+echo "kernel.bpf_stats_enabled=$(sysctl -n kernel.bpf_stats_enabled)"
+pause 2
 SUDO_RUN "bash -c 'pkill -x virtax-meter 2>/dev/null || true; rm -f $AUDIT_LOG $DAEMON_LOG /tmp/virtax-meter-demo.pid'"
 umask 077
 cat > /tmp/vm-demo-env <<EOF
@@ -135,24 +139,50 @@ sleep 2
 tail -n 6 "$DAEMON_LOG" | sed 's/^/  /'
 pause 4
 
-banner "STEP 4 | Real Kernel eBPF Overhead (bpftool prog show) & Lineage Billing"
-step "Live kernel-measured nanoseconds/call (kernel.bpf_stats_enabled=1):"
+clear
+banner "=== Kernel eBPF Nanosecond Overhead (kernel.bpf_stats_enabled=1) ==="
+echo "kernel.bpf_stats_enabled=$(sysctl -n kernel.bpf_stats_enabled)"
+echo "$ sudo bpftool -j prog show"
 BPFJ=$(SUDO_RUN "bpftool -j prog show")
 python3 -c '
 import json, sys
 progs = json.loads(sys.argv[1])
-print("  " + "PROGRAM".ljust(24) + " " + "TYPE".ljust(12) + " " + "RUN_CNT".rjust(10) + " " + "AVG_NS/CALL".rjust(14))
-print("  " + "-" * 64)
-seen = set()
+order = [
+    "virtax_meter_tx",
+    "virtax_meter_rx",
+    "virtax_meter_kvm_entry",
+    "virtax_meter_kvm_exit",
+    "at_the_machine",
+]
+print("PROGRAM".ljust(24) + "TYPE".ljust(12) + "RUN_CNT".rjust(10) + "RUN_TIME_NS".rjust(14) + "AVG_NS/CALL".rjust(14))
+print("-" * 74)
+by_name = {}
 for p in progs:
-    name, pid = p.get("name", ""), p.get("id")
-    if pid in seen: continue
-    if (name.startswith("virtax_meter_") or name == "at_the_machine") and p.get("run_cnt", 0) > 0:
-        seen.add(pid)
-        cnt, ns = p["run_cnt"], p["run_time_ns"]
-        t = p.get("type", "?"); print(f"  {name:<24} {t:<12} {cnt:>10} {ns/cnt:>11.1f} ns")
+    name = p.get("name", "")
+    if name not in order:
+        continue
+    cnt = int(p.get("run_cnt", 0) or 0)
+    if cnt <= 0:
+        continue
+    prev = by_name.get(name)
+    if prev is None or cnt > int(prev.get("run_cnt", 0) or 0):
+        by_name[name] = p
+for name in order:
+    p = by_name.get(name)
+    if not p:
+        print(name.ljust(24) + "(not observed)")
+        continue
+    cnt = int(p.get("run_cnt", 0) or 0)
+    ns = int(p.get("run_time_ns", 0) or 0)
+    avg = (ns / cnt) if cnt else 0.0
+    typ = str(p.get("type", "?"))
+    print(f"{name:<24}{typ:<12}{cnt:>10}{ns:>14}{avg:>11.1f} ns")
 ' "$BPFJ"
 echo ""
+echo "avg ns/call = run_time_ns / run_cnt   (kernel-measured, not estimated)"
+pause 5
+
+banner "STEP 5 | Zero-Double-Count Lineage Billing Tree"
 step "Final Zero-Double-Count Lineage Billing Tree (virtax-meter bill):"
 $BIN bill
 pause 6
