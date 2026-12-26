@@ -356,11 +356,11 @@ int virtax_meter_tx(struct __sk_buff *skb) {
             ev->_pad = 0;
 
             if (payload_offset > 0 && payload_offset < skb->len) {
-                __u32 avail = skb->len - payload_offset;
+                __u64 avail = (__u64)(skb->len - payload_offset);
                 if (avail > PAYLOAD_SAMPLE_LEN)
                     avail = PAYLOAD_SAMPLE_LEN;
                 asm volatile("" : "+r"(avail));
-                if (avail >= 1 && avail <= PAYLOAD_SAMPLE_LEN) {
+                if (avail > 0) {
                     if (bpf_skb_load_bytes(skb, payload_offset, ev->payload_sample, avail) == 0) {
                         ev->sample_len = (__u16)avail;
                     }

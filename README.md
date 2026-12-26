@@ -260,3 +260,22 @@ Run the automated live demo or kernel overhead benchmark:
 - **v0.1.0 (Dec 26, 2026)**: Initial release — CO-RE eBPF TCX `BPF_F_BEFORE` coexistence with Virtax `at_the_machine`, KVM vCPU tracepoints, zero-double-count Point-lineage `UsageEpoch` ledger, guest `/etc/machine-id` hook, zero-decryption DNS/TLS SNI audit, Prometheus `/metrics`.
 - **v0.2.0 (Dec 26, 2026)**: Added in-kernel active egress enforcement (`BPF_MAP_TYPE_LPM_TRIE` CIDR + port hash + `TCX_DROP`), hot-reloadable `/policy/*` HTTP API with policy persistence across Point forks & Hibernate/Wake tap recreation, Prometheus drop counters, real `kernel.bpf_stats_enabled=1` nanosecond overhead benchmark (`scripts/bench.sh`), and zero-dependency embedded dark-mode Web Console (`/` + SSE `/events`).
 - **v0.3.0 (Dec 26, 2026)**: Added in-kernel per-microVM token-bucket egress rate limiter (`policy_ratelimit_map` + `bpf_spin_lock`, `/policy/ratelimit`, throttled counters), per-microVM KVM VM-exit reason telemetry (`kvm_exit_reason_map`, `virtax_meter_kvm_exits_total`, bill top-3), SHA-256 hash-chained `audit.jsonl` with `virtax-meter verify-audit`, interactive Web Console controls and KVM exit bars, and rate-limit inheritance across Point forks and Hibernate/Wake tap rebind.
+
+## Live 2-Host Frankfurt Multi-Node Verification (v0.4.0)
+
+Verified live across two dedicated Frankfurt (`fra`) `boxd` AMD EPYC hosts (8 vCPU / 32 GiB RAM each, Linux `6.18.0-boxd6`, `virtax-host-dkms` 0.1.21 loaded, `vx 0.1.21`, `0.190 ms` private LAN RTT):
+
+- **Host A (`virtax-fra-a`, `10.40.104.132`)**: `virtax-meter hub` (`:9110`) + `fra-worker-0` (`:9464`) + Virtax 0.1.21
+- **Host B (`virtax-fra-b`, `10.40.195.98`)**: `fra-worker-1` (`:9464`) + Virtax 0.1.21
+- **Fleet Discovery**: `GET /fleet/nodes` reported both `fra-worker-0` and `fra-worker-1` `online` (`GET /` Fleet Web Console HTTP 200).
+- **TCX `BPF_F_BEFORE` Coexistence**: Verified via `bpftool net show` on both hosts (`virtax-x5396c28(12)` on `fra-worker-0`, `virtax-x42c7857(11)` on `fra-worker-1`).
+- **Federated Policy Broadcast**:
+  - `POST /fleet/policy/block` (`169.254.169.254/32`, port `22`, `enforce`) -> Hub `epoch=1`, `fra-worker-0=HTTP 200`, `fra-worker-1=HTTP 200`
+  - `POST /fleet/policy/ratelimit` (`8192 B/s`, burst `8192 B`) -> Hub `epoch=2`, `fra-worker-0=HTTP 200`, `fra-worker-1=HTTP 200`
+- **Cross-Host Lineage Billing (`GET /fleet/lineage`)**: `parent-vm` (`mch_27ee4a25def8227301f4` on `fra-worker-0`) -> Virtax Point (`pnt_0caf39be2cfa546568c0`) -> `child-vm` (`mch_08e7d75aaac293dda095` on `fra-worker-1`) merged under ONE `lineage_root` with zero double-counting:
+  - `parent-vm` (`fra-worker-0`): `tx=32,746 B`, `rx=458,994 B`, `dropped_pkts=1`, `throttled_pkts=4`
+  - `child-vm` (`fra-worker-1`): `tx=36,276 B`, `rx=459,938 B`, `dropped_pkts=1`, `throttled_pkts=5`
+  - **Merged Lineage Total**: `tx=69,022 B`, `rx=918,932 B`, `dropped_pkts=2`, `throttled_pkts=9`
+- **Kernel BPF Overhead (`kernel.bpf_stats_enabled=1`, `6.18.0-boxd6`)**: `virtax_meter_tx` `6,468.8 ns/call` (60 calls), `virtax_meter_rx` `936.8 ns/call` (68 calls).
+- **Cross-Host SHA-256 Audit Verify & Tamper Detection (`GET /fleet/audit/verify`)**: Clean fleet passed `2/2` (`fra-worker-0`: 45 records, `fra-worker-1`: 56 records); 1-byte tamper in `fra-worker-1`'s audit log was immediately caught (`ok=false`, `passed=1/2`, `failed=1`).
+- **Portability Hardening**: Added `__u64` bounds-narrowing for Clang 18 + Linux 6.18 BPF verifier in `ebpf/virtax_meter.bpf.c` and automatic `tracefs` capability detection in `ebpf/loader.c` so `virtax-meter` runs seamlessly on both full generic kernels (with KVM tracepoints) and minimal cloud kernels without `tracefs`.

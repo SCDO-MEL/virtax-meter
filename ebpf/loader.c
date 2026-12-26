@@ -129,6 +129,14 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
         free(m);
         return NULL;
     }
+    /* Gracefully disable KVM tracepoint autoload on minimal kernels lacking tracefs. */
+    if (access("/sys/kernel/tracing/events/kvm/kvm_entry/id", R_OK) != 0 &&
+        access("/sys/kernel/debug/tracing/events/kvm/kvm_entry/id", R_OK) != 0) {
+        struct bpf_program *tp_ke = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_entry");
+        struct bpf_program *tp_kx = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_exit");
+        if (tp_ke) bpf_program__set_autoload(tp_ke, false);
+        if (tp_kx) bpf_program__set_autoload(tp_kx, false);
+    }
     if (bpf_object__load(m->obj) != 0) {
         fprintf(stderr, "meter_bpf: failed to load %s: %s\n", obj_path, strerror(errno));
         bpf_object__close(m->obj);
@@ -161,8 +169,8 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
         return NULL;
     }
 
-    if (p_ke) m->kvm_entry_link = bpf_program__attach(p_ke);
-    if (p_kx) m->kvm_exit_link  = bpf_program__attach(p_kx);
+    if (p_ke && bpf_program__autoload(p_ke)) m->kvm_entry_link = bpf_program__attach(p_ke);
+    if (p_kx && bpf_program__autoload(p_kx)) m->kvm_exit_link  = bpf_program__attach(p_kx);
 
     m->rb = ring_buffer__new(m->map_rb_fd, rb_trampoline, m, NULL);
     if (!m->rb) {
