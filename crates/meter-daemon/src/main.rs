@@ -1,0 +1,525 @@
+mod bpf_ffi;
+
+use bpf_ffi::LiveBpf;
+use meter_common::{EgressEventRaw, virtax_tap_name};
+use meter_core::ledger::LineageLedger;
+use meter_core::metrics::{render_billing_tree, render_prometheus};
+use meter_core::model::{EgressAuditRecord, MachineIdentity, RawSample};
+use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
+use meter_services::{GuestHook, handle_guest_hook};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+struct DaemonState {
+    ledger: LineageLedger,
+    policy: EgressPolicy,
+    recent_audit: VecDeque<EgressAuditRecord>,
+    audit_log_path: String,
+    known_points: BTreeSet<String>,
+    machine_phases: BTreeMap<String, String>,
+    attached_ifindexes: BTreeMap<String, u32>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn read_ifindex(tap_name: &str) -> Option<u32> {
+    let path = format!("/sys/class/net/{tap_name}/ifindex");
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn find_vmm_pid_for_tap(tap_name: &str) -> Option<u32> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let pid_str = entry.file_name();
+        let Ok(pid) = pid_str.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if comm.trim() != "virtax-vmm" {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(text) = fs::read_to_string(fd.path()) {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("iff:") {
+                        if rest.trim() == tap_name {
+                            return Some(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_vx_json(vx_bin: &str, args: &[&str]) -> Option<Value> {
+    let output = Command::new(vx_bin).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *mut c_void) {
+    if ev_ptr.is_null() || user_data.is_null() {
+        return;
+    }
+    let ev = unsafe { &*ev_ptr };
+    let shared = unsafe { &*(user_data as *const Arc<Mutex<DaemonState>>) };
+    let Ok(mut st) = shared.lock() else {
+        return;
+    };
+
+    let Some(id) = st.ledger.machine_by_ifindex(ev.ifindex).cloned() else {
+        return;
+    };
+
+    let src_ip = Ipv4Addr::from(u32::from_be(ev.src_ip_v4));
+    let dst_ip = Ipv4Addr::from(u32::from_be(ev.dst_ip_v4));
+    let proto_str = match ev.proto {
+        6 => "TCP",
+        17 => "UDP",
+        1 => "ICMP",
+        _ => "OTHER",
+    };
+
+    let sample_len = (ev.sample_len as usize).min(ev.payload_sample.len());
+    let sample = &ev.payload_sample[..sample_len];
+    let dns_qname = if ev.proto == 17 && ev.dst_port == 53 {
+        parse_dns_qname(sample)
+    } else {
+        None
+    };
+    let tls_sni = if ev.proto == 6 && ev.dst_port == 443 {
+        parse_tls_sni(sample)
+    } else {
+        None
+    };
+
+    let anomalies = st.policy.evaluate(
+        dst_ip,
+        ev.dst_port,
+        dns_qname.as_deref(),
+        tls_sni.as_deref(),
+        None,
+    );
+    let epoch_id = st
+        .ledger
+        .record_egress_event(&id.machine_id, anomalies.len())
+        .unwrap_or(0);
+
+    let rec = EgressAuditRecord {
+        ts_ms: now_ms(),
+        machine_id: id.machine_id.clone(),
+        parent_machine_id: id.parent_machine_id.clone(),
+        epoch_id,
+        tenant: id.tenant.clone(),
+        network: id.network.clone(),
+        src_ip: src_ip.to_string(),
+        dst_ip: dst_ip.to_string(),
+        src_port: ev.src_port,
+        dst_port: ev.dst_port,
+        proto: proto_str.to_owned(),
+        bytes: u64::from(ev.pkt_len),
+        dns_qname,
+        tls_sni,
+        anomalies,
+    };
+
+    if let Ok(line) = serde_json::to_string(&rec) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&st.audit_log_path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    st.recent_audit.push_back(rec);
+    while st.recent_audit.len() > 200 {
+        st.recent_audit.pop_front();
+    }
+}
+
+fn handle_http_client(mut stream: TcpStream, state: &Arc<Mutex<DaemonState>>) {
+    let mut buf = [0u8; 4096];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+
+    let (status, content_type, body) = match (method, path) {
+        ("GET", "/metrics") => {
+            let st = state.lock().unwrap();
+            ("200 OK", "text/plain; version=0.0.4", render_prometheus(&st.ledger))
+        }
+        ("GET", "/bill") => {
+            let st = state.lock().unwrap();
+            ("200 OK", "text/plain; charset=utf-8", render_billing_tree(&st.ledger))
+        }
+        ("GET", "/audit") => {
+            let st = state.lock().unwrap();
+            let mut out = String::new();
+            for rec in &st.recent_audit {
+                if let Ok(line) = serde_json::to_string(rec) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            ("200 OK", "application/x-ndjson", out)
+        }
+        ("GET", "/health") => ("200 OK", "application/json", r#"{"status":"ok"}"#.to_owned() + "\n"),
+        _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn reconcile_once(
+    vx_bin: &str,
+    tap_prefix: &str,
+    bpf: &LiveBpf,
+    state: &Arc<Mutex<DaemonState>>,
+) {
+    let ts = now_ms();
+
+    // 1. Check points first so parent before-capture seals before clones attach
+    if let Some(pts_val) = run_vx_json(vx_bin, &["point", "list", "--json"]) {
+        let pts = pts_val
+            .get("points")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut st = state.lock().unwrap();
+        for p in pts {
+            let Some(pid) = p.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if st.known_points.contains(pid) {
+                continue;
+            }
+            if let Some(of_machine) = p.get("of").and_then(|v| v.as_str()) {
+                if st.ledger.machine_identity(of_machine).is_some() {
+                    let final_sample = st
+                        .attached_ifindexes
+                        .get(of_machine)
+                        .copied()
+                        .and_then(|ifx| {
+                            let tc = bpf.read_tap(ifx)?;
+                            let vmm_pid = st.ledger.machine_identity(of_machine)?.vmm_pid;
+                            let kc = vmm_pid.and_then(|p| bpf.read_kvm(p)).unwrap_or_default();
+                            Some(RawSample {
+                                ifindex: ifx,
+                                tx_bytes: tc.tx_bytes,
+                                tx_packets: tc.tx_packets,
+                                rx_bytes: tc.rx_bytes,
+                                rx_packets: tc.rx_packets,
+                                vcpu_ns: kc.vcpu_run_ns,
+                                vm_exits: kc.vm_exits,
+                                sampled_at_ms: ts,
+                            })
+                        });
+                    let _ = st.ledger.on_before_capture(of_machine, pid.to_owned(), final_sample, ts);
+                    eprintln!("[virtax-meter] point {pid} captured from {of_machine} -> sealed pre-capture epoch");
+                }
+            }
+            st.known_points.insert(pid.to_owned());
+        }
+    }
+
+    // 2. Reconcile machines
+    let Some(m_val) = run_vx_json(vx_bin, &["machine", "list", "--json"]) else {
+        return;
+    };
+    let machines = m_val
+        .get("machines")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut st = state.lock().unwrap();
+    for m in machines {
+        let Some(mid) = m.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(mid).to_owned();
+        let phase = m.get("phase").and_then(|v| v.as_str()).unwrap_or("unknown").to_owned();
+        let from_point = m.get("from").and_then(|v| v.as_str()).or_else(|| m.get("labels").and_then(|l| l.get("from-point")).and_then(|v| v.as_str())).map(str::to_owned);
+        let tenant = m
+            .get("labels")
+            .and_then(|l| l.get("tenant"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_owned();
+
+        let mut net_name = "eth0".to_owned();
+        let mut network = "default".to_owned();
+        let mut overlay_ip = None;
+        if let Some(devs) = m
+            .get("shape")
+            .and_then(|s| s.get("devices"))
+            .and_then(|d| d.as_array())
+        {
+            for d in devs {
+                if d.get("kind").and_then(|v| v.as_str()) == Some("net") {
+                    if let Some(n) = d.get("name").and_then(|v| v.as_str()) {
+                        net_name = n.to_owned();
+                    }
+                    if let Some(nw) = d.get("network").and_then(|v| v.as_str()) {
+                        network = nw.to_owned();
+                    }
+                    overlay_ip = d.get("address").and_then(|v| v.as_str()).map(str::to_owned);
+                    break;
+                }
+            }
+        }
+
+        let tap_name = virtax_tap_name(tap_prefix, mid, &net_name);
+        let ifindex = read_ifindex(&tap_name);
+        let vmm_pid = find_vmm_pid_for_tap(&tap_name);
+        let prev_phase = st.machine_phases.get(mid).cloned();
+
+        if st.ledger.machine_identity(mid).is_none() {
+            let ident = MachineIdentity {
+                machine_id: mid.to_owned(),
+                name: name.clone(),
+                tenant,
+                network,
+                overlay_ip,
+                tap_name: tap_name.clone(),
+                tap_ifindex: ifindex,
+                vmm_pid,
+                vcpus: m.get("shape").and_then(|s| s.get("cpus")).and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                memory_bytes: m.get("shape").and_then(|s| s.get("memory")).and_then(|v| v.as_u64()).unwrap_or(0),
+                parent_machine_id: None,
+                source_point_id: from_point.clone(),
+                labels: BTreeMap::new(),
+            };
+            if let Some(pt) = from_point.as_deref() {
+                let _ = st.ledger.on_after_start_from_point(ident, pt, format!("guest-{mid}"), ts);
+                eprintln!("[virtax-meter] registered FORKED machine {mid} ({name}) from point {pt} tap={tap_name} ifindex={ifindex:?} vmm_pid={vmm_pid:?}");
+            } else {
+                st.ledger.on_boot(ident, ts, Some(format!("guest-{mid}")));
+                eprintln!("[virtax-meter] registered ROOT machine {mid} ({name}) tap={tap_name} ifindex={ifindex:?} vmm_pid={vmm_pid:?}");
+            }
+        } else {
+            // Detect Hibernate / Wake / Stop transitions
+            match (prev_phase.as_deref(), phase.as_str()) {
+                (Some("running"), "hibernated") | (Some("hibernating"), "hibernated") => {
+                    if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
+                        bpf.detach_tap(old_ifx);
+                    }
+                    let _ = st.ledger.on_hibernate(mid, None, ts);
+                    eprintln!("[virtax-meter] machine {mid} HIBERNATED -> sealed epoch");
+                }
+                (Some("hibernated"), "running") | (Some("waking"), "running") => {
+                    let _ = st.ledger.on_after_wake(mid, ifindex, None, ts);
+                    eprintln!("[virtax-meter] machine {mid} WOKE UP -> opened new epoch tap={tap_name} ifindex={ifindex:?}");
+                }
+                (Some("running"), "stopped") => {
+                    if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
+                        bpf.detach_tap(old_ifx);
+                    }
+                    let _ = st.ledger.on_stop(mid, None, ts);
+                    eprintln!("[virtax-meter] machine {mid} STOPPED -> sealed epoch");
+                }
+                _ => {}
+            }
+        }
+        st.machine_phases.insert(mid.to_owned(), phase.clone());
+
+        // Attach TCX eBPF to running machine's tap if not attached yet (or if ifindex changed on wake)
+        if phase == "running" {
+            if let Some(ifx) = ifindex {
+                let already = st.attached_ifindexes.get(mid).copied();
+                if already != Some(ifx) {
+                    if let Some(old) = already {
+                        bpf.detach_tap(old);
+                    }
+                    match bpf.attach_tap(ifx) {
+                        Ok(()) => {
+                            st.attached_ifindexes.insert(mid.to_owned(), ifx);
+                            eprintln!("[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid}");
+                        }
+                        Err(e) => {
+                            eprintln!("[virtax-meter] failed attaching to {tap_name}({ifx}): {e}");
+                        }
+                    }
+                }
+
+                // Sample live eBPF tap + KVM vCPU counters
+                let tc = bpf.read_tap(ifx).unwrap_or_default();
+                let kc = vmm_pid.and_then(|p| bpf.read_kvm(p)).unwrap_or_default();
+                let _ = st.ledger.record_sample(
+                    mid,
+                    RawSample {
+                        ifindex: ifx,
+                        tx_bytes: tc.tx_bytes,
+                        tx_packets: tc.tx_packets,
+                        rx_bytes: tc.rx_bytes,
+                        rx_packets: tc.rx_packets,
+                        vcpu_ns: kc.vcpu_run_ns,
+                        vm_exits: kc.vm_exits,
+                        sampled_at_ms: ts,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn run_live_daemon(args: &[String]) {
+    let mut bpf_obj = "/home/scdo/virtax-meter/ebpf/virtax_meter.bpf.o".to_owned();
+    let mut listen = "127.0.0.1:9464".to_owned();
+    let mut audit_log = "/tmp/virtax-meter-audit.jsonl".to_owned();
+    let mut tap_prefix = "virtax-x".to_owned();
+    let mut vx_bin = "/home/scdo/.local/bin/vx".to_owned();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bpf-obj" if i + 1 < args.len() => { bpf_obj = args[i + 1].clone(); i += 2; }
+            "--listen" if i + 1 < args.len() => { listen = args[i + 1].clone(); i += 2; }
+            "--audit-log" if i + 1 < args.len() => { audit_log = args[i + 1].clone(); i += 2; }
+            "--tap-prefix" if i + 1 < args.len() => { tap_prefix = args[i + 1].clone(); i += 2; }
+            "--vx" if i + 1 < args.len() => { vx_bin = args[i + 1].clone(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let state = Arc::new(Mutex::new(DaemonState {
+        ledger: LineageLedger::new(),
+        policy: EgressPolicy::default(),
+        recent_audit: VecDeque::new(),
+        audit_log_path: audit_log.clone(),
+        known_points: BTreeSet::new(),
+        machine_phases: BTreeMap::new(),
+        attached_ifindexes: BTreeMap::new(),
+    }));
+
+    // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
+    let cb_ptr = Box::into_raw(Box::new(Arc::clone(&state))) as *mut c_void;
+    let bpf = LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object");
+    eprintln!("[virtax-meter] loaded eBPF object {bpf_obj} + KVM tracepoints");
+
+    // Start HTTP server (/metrics, /bill, /audit, /health)
+    let http_state = Arc::clone(&state);
+    let listener = TcpListener::bind(&listen).expect("bind HTTP server");
+    eprintln!("[virtax-meter] HTTP listening on http://{listen} (/metrics, /bill, /audit)");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            handle_http_client(stream, &http_state);
+        }
+    });
+
+    // Main loop: reconcile every 500ms, poll ringbuf every 100ms
+    let mut tick = 0u64;
+    loop {
+        if tick % 5 == 0 {
+            reconcile_once(&vx_bin, &tap_prefix, &bpf, &state);
+        }
+        let _ = bpf.poll_ringbuf(100);
+        tick = tick.wrapping_add(1);
+    }
+}
+
+fn run_guest_hook_cmd(args: &[String]) {
+    let hook = match args.first().map(String::as_str) {
+        Some("before-capture") => GuestHook::BeforeCapture,
+        Some("after-start-from-point") => GuestHook::AfterStartFromPoint,
+        Some("after-wake") => GuestHook::AfterWake,
+        other => {
+            eprintln!("usage: virtax-meter guest-hook <before-capture|after-start-from-point|after-wake> (got {other:?})");
+            std::process::exit(2);
+        }
+    };
+    let mid_path = args.get(1).map(String::as_str).unwrap_or("/etc/machine-id");
+    let state_path = args.get(2).map(String::as_str).unwrap_or("/run/virtax-meter/lineage.json");
+    let notice = handle_guest_hook(
+        hook,
+        Path::new(mid_path),
+        Path::new(state_path),
+        now_ms(),
+        u64::from(std::process::id()),
+    )
+    .expect("guest hook failed");
+    println!("{}", serde_json::to_string(&notice).unwrap());
+}
+
+fn http_get(addr: &str, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    Ok(resp.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or(resp))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    match cmd {
+        "run" => run_live_daemon(&args[2..]),
+        "bill" => {
+            let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9464");
+            match http_get(addr, "/bill") {
+                Ok(body) => print!("{body}"),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+            }
+        }
+        "audit" => {
+            let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9464");
+            match http_get(addr, "/audit") {
+                Ok(body) => print!("{body}"),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+            }
+        }
+        "watch" => {
+            let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9464");
+            loop {
+                print!("\x1b[2J\x1b[H");
+                if let Ok(body) = http_get(addr, "/bill") {
+                    println!("{body}");
+                }
+                if let Ok(audit) = http_get(addr, "/audit") {
+                    println!("--- RECENT EGRESS AUDIT (last 8) ---");
+                    let lines: Vec<&str> = audit.lines().collect();
+                    for l in lines.iter().rev().take(8).rev() {
+                        println!("{l}");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        "guest-hook" => run_guest_hook_cmd(&args[2..]),
+        _ => {
+            eprintln!("virtax-meter commands: run | bill | audit | watch | guest-hook");
+            std::process::exit(1);
+        }
+    }
+}

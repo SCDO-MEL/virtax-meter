@@ -1,0 +1,8 @@
+/target/
+/ebpf/vmlinux.h
+/ebpf/*.o
+/ebpf/*.a
+/demo/*.mp4
+*.jsonl
+*.log
+.virtax-state/

@@ -1,0 +1,15 @@
+[package]
+name = "meter-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "virtax-meter"
+path = "src/main.rs"
+
+[dependencies]
+meter-common = { path = "../meter-common" }
+meter-core = { path = "../meter-core" }
+meter-services = { path = "../meter-services" }
+serde_json.workspace = true

@@ -1,0 +1,219 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <linux/bpf.h>
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+
+#define MAX_TAPS 256
+#define PAYLOAD_SAMPLE_LEN 384
+
+struct tap_counters {
+    uint64_t tx_packets;
+    uint64_t tx_bytes;
+    uint64_t rx_packets;
+    uint64_t rx_bytes;
+    uint64_t last_seen_ns;
+};
+
+struct kvm_counters {
+    uint64_t vcpu_run_ns;
+    uint64_t vm_exits;
+    uint64_t last_entry_ns;
+};
+
+struct egress_event {
+    uint64_t ts_ns;
+    uint32_t ifindex;
+    uint32_t src_ip_v4;
+    uint32_t dst_ip_v4;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint8_t  proto;
+    uint8_t  tcp_flags;
+    uint16_t sample_len;
+    uint32_t pkt_len;
+    uint8_t  payload_sample[PAYLOAD_SAMPLE_LEN];
+};
+
+typedef void (*egress_cb_t)(const struct egress_event *ev, void *user_data);
+
+struct tap_link_entry {
+    uint32_t ifindex;
+    int tx_link_fd;
+    int rx_link_fd;
+};
+
+struct meter_bpf_ctx {
+    struct bpf_object *obj;
+    struct bpf_program *prog_tx;
+    struct bpf_program *prog_rx;
+    struct bpf_link *kvm_entry_link;
+    struct bpf_link *kvm_exit_link;
+    int map_tap_fd;
+    int map_kvm_fd;
+    int map_rb_fd;
+    int num_cpus;
+    struct ring_buffer *rb;
+    egress_cb_t cb;
+    void *user_data;
+    struct tap_link_entry taps[MAX_TAPS];
+    int tap_count;
+};
+
+static int rb_trampoline(void *ctx, void *data, size_t size) {
+    struct meter_bpf_ctx *m = (struct meter_bpf_ctx *)ctx;
+    if (m->cb && size >= sizeof(struct egress_event)) {
+        m->cb((const struct egress_event *)data, m->user_data);
+    }
+    return 0;
+}
+
+struct meter_bpf_ctx *meter_bpf_open_and_load(
+    const char *obj_path,
+    egress_cb_t cb,
+    void *user_data
+) {
+    struct meter_bpf_ctx *m = calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->cb = cb;
+    m->user_data = user_data;
+    m->num_cpus = libbpf_num_possible_cpus();
+    if (m->num_cpus <= 0) m->num_cpus = 1;
+
+    m->obj = bpf_object__open_file(obj_path, NULL);
+    if (!m->obj) {
+        fprintf(stderr, "meter_bpf: failed to open %s: %s\n", obj_path, strerror(errno));
+        free(m);
+        return NULL;
+    }
+    if (bpf_object__load(m->obj) != 0) {
+        fprintf(stderr, "meter_bpf: failed to load %s: %s\n", obj_path, strerror(errno));
+        bpf_object__close(m->obj);
+        free(m);
+        return NULL;
+    }
+
+    m->prog_tx = bpf_object__find_program_by_name(m->obj, "virtax_meter_tx");
+    m->prog_rx = bpf_object__find_program_by_name(m->obj, "virtax_meter_rx");
+    struct bpf_program *p_ke = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_entry");
+    struct bpf_program *p_kx = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_exit");
+
+    m->map_tap_fd = bpf_object__find_map_fd_by_name(m->obj, "meter_tap_counters");
+    m->map_kvm_fd = bpf_object__find_map_fd_by_name(m->obj, "meter_kvm_counters");
+    m->map_rb_fd  = bpf_object__find_map_fd_by_name(m->obj, "meter_egress_rb");
+
+    if (!m->prog_tx || !m->prog_rx || m->map_tap_fd < 0 || m->map_kvm_fd < 0 || m->map_rb_fd < 0) {
+        fprintf(stderr, "meter_bpf: missing expected programs or maps\n");
+        bpf_object__close(m->obj);
+        free(m);
+        return NULL;
+    }
+
+    if (p_ke) m->kvm_entry_link = bpf_program__attach(p_ke);
+    if (p_kx) m->kvm_exit_link  = bpf_program__attach(p_kx);
+
+    m->rb = ring_buffer__new(m->map_rb_fd, rb_trampoline, m, NULL);
+    if (!m->rb) {
+        fprintf(stderr, "meter_bpf: failed to create ringbuf\n");
+    }
+    return m;
+}
+
+int meter_bpf_attach_tap(struct meter_bpf_ctx *m, uint32_t ifindex) {
+    if (!m) return -EINVAL;
+    for (int i = 0; i < m->tap_count; i++) {
+        if (m->taps[i].ifindex == ifindex) return 0; // already attached
+    }
+    if (m->tap_count >= MAX_TAPS) return -ENOMEM;
+
+    int tx_fd = bpf_program__fd(m->prog_tx);
+    int rx_fd = bpf_program__fd(m->prog_rx);
+
+    // Attach TX on TCX INGRESS with BPF_F_BEFORE so we run BEFORE Virtax's at_the_machine (Order::Last).
+    LIBBPF_OPTS(bpf_link_create_opts, tx_opts);
+    tx_opts.flags = BPF_F_BEFORE;
+    int tx_link = bpf_link_create(tx_fd, ifindex, BPF_TCX_INGRESS, &tx_opts);
+    if (tx_link < 0) {
+        fprintf(stderr, "meter_bpf: attach tcx/ingress ifindex=%u failed: %s\n", ifindex, strerror(-tx_link));
+        return tx_link;
+    }
+
+    // Attach RX on TCX EGRESS (no Virtax program attached here).
+    LIBBPF_OPTS(bpf_link_create_opts, rx_opts);
+    int rx_link = bpf_link_create(rx_fd, ifindex, BPF_TCX_EGRESS, &rx_opts);
+    if (rx_link < 0) {
+        fprintf(stderr, "meter_bpf: attach tcx/egress ifindex=%u failed: %s\n", ifindex, strerror(-rx_link));
+        close(tx_link);
+        return rx_link;
+    }
+
+    m->taps[m->tap_count].ifindex = ifindex;
+    m->taps[m->tap_count].tx_link_fd = tx_link;
+    m->taps[m->tap_count].rx_link_fd = rx_link;
+    m->tap_count++;
+    return 0;
+}
+
+int meter_bpf_detach_tap(struct meter_bpf_ctx *m, uint32_t ifindex) {
+    if (!m) return -EINVAL;
+    for (int i = 0; i < m->tap_count; i++) {
+        if (m->taps[i].ifindex == ifindex) {
+            if (m->taps[i].tx_link_fd >= 0) close(m->taps[i].tx_link_fd);
+            if (m->taps[i].rx_link_fd >= 0) close(m->taps[i].rx_link_fd);
+            m->taps[i] = m->taps[m->tap_count - 1];
+            m->tap_count--;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int meter_bpf_read_tap(struct meter_bpf_ctx *m, uint32_t ifindex, struct tap_counters *out) {
+    if (!m || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    struct tap_counters *percpu = calloc((size_t)m->num_cpus, sizeof(struct tap_counters));
+    if (!percpu) return -ENOMEM;
+
+    int rc = bpf_map_lookup_elem(m->map_tap_fd, &ifindex, percpu);
+    if (rc == 0) {
+        for (int i = 0; i < m->num_cpus; i++) {
+            out->tx_packets += percpu[i].tx_packets;
+            out->tx_bytes   += percpu[i].tx_bytes;
+            out->rx_packets += percpu[i].rx_packets;
+            out->rx_bytes   += percpu[i].rx_bytes;
+            if (percpu[i].last_seen_ns > out->last_seen_ns)
+                out->last_seen_ns = percpu[i].last_seen_ns;
+        }
+    }
+    free(percpu);
+    return rc;
+}
+
+int meter_bpf_read_kvm(struct meter_bpf_ctx *m, uint32_t tgid, struct kvm_counters *out) {
+    if (!m || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    return bpf_map_lookup_elem(m->map_kvm_fd, &tgid, out);
+}
+
+int meter_bpf_poll_ringbuf(struct meter_bpf_ctx *m, int timeout_ms) {
+    if (!m || !m->rb) return 0;
+    return ring_buffer__poll(m->rb, timeout_ms);
+}
+
+void meter_bpf_close(struct meter_bpf_ctx *m) {
+    if (!m) return;
+    for (int i = 0; i < m->tap_count; i++) {
+        if (m->taps[i].tx_link_fd >= 0) close(m->taps[i].tx_link_fd);
+        if (m->taps[i].rx_link_fd >= 0) close(m->taps[i].rx_link_fd);
+    }
+    if (m->rb) ring_buffer__free(m->rb);
+    if (m->kvm_entry_link) bpf_link__destroy(m->kvm_entry_link);
+    if (m->kvm_exit_link) bpf_link__destroy(m->kvm_exit_link);
+    if (m->obj) bpf_object__close(m->obj);
+    free(m);
+}

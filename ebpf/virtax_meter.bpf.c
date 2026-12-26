@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-2.0
+// virtax-meter eBPF dataplane — safely coexists with Virtax's TCX programs.
+//
+// Attach points:
+//   1. SEC("tcx/ingress") virtax_meter_tx -> attached with BPF_F_BEFORE / LinkOrder::first()
+//      ahead of Virtax's at_the_machine (Order::Last). Strictly read-only, returns TCX_NEXT.
+//   2. SEC("tcx/egress")  virtax_meter_rx -> attached on tap egress (no Virtax program).
+//      Strictly read-only, returns TCX_NEXT.
+//   3. SEC("tracepoint/kvm/kvm_entry") & SEC("tracepoint/kvm/kvm_exit") -> per-VMM-PID vCPU ns.
+
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/in.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+
+#define PAYLOAD_SAMPLE_LEN 384
+
+struct tap_counters {
+    __u64 tx_packets;
+    __u64 tx_bytes;
+    __u64 rx_packets;
+    __u64 rx_bytes;
+    __u64 last_seen_ns;
+};
+
+struct kvm_counters {
+    __u64 vcpu_run_ns;
+    __u64 vm_exits;
+    __u64 last_entry_ns;
+};
+
+struct egress_event {
+    __u64 ts_ns;
+    __u32 ifindex;
+    __u32 src_ip_v4;
+    __u32 dst_ip_v4;
+    __u16 src_port;
+    __u16 dst_port;
+    __u8  proto;
+    __u8  tcp_flags;
+    __u16 sample_len;
+    __u32 pkt_len;
+    __u8  payload_sample[PAYLOAD_SAMPLE_LEN];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32); // ifindex
+    __type(value, struct tap_counters);
+} meter_tap_counters SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32); // VMM TGID
+    __type(value, struct kvm_counters);
+} meter_kvm_counters SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u32); // vCPU TID
+    __type(value, __u64); // entry timestamp ns
+} meter_vcpu_entry SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20); // 1 MiB ringbuf
+} meter_egress_rb SEC(".maps");
+
+static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx) {
+    struct tap_counters *c = bpf_map_lookup_elem(&meter_tap_counters, &ifindex);
+    __u64 now = bpf_ktime_get_ns();
+    if (!c) {
+        struct tap_counters init = {};
+        if (is_tx) {
+            init.tx_packets = 1;
+            init.tx_bytes = len;
+        } else {
+            init.rx_packets = 1;
+            init.rx_bytes = len;
+        }
+        init.last_seen_ns = now;
+        bpf_map_update_elem(&meter_tap_counters, &ifindex, &init, BPF_ANY);
+        return;
+    }
+    if (is_tx) {
+        c->tx_packets += 1;
+        c->tx_bytes += len;
+    } else {
+        c->rx_packets += 1;
+        c->rx_bytes += len;
+    }
+    c->last_seen_ns = now;
+}
+
+SEC("tcx/ingress")
+int virtax_meter_tx(struct __sk_buff *skb) {
+    __u32 ifindex = skb->ifindex;
+    update_tap(ifindex, skb->len, 1);
+
+    void *data = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return TCX_NEXT;
+    if (eth->h_proto != bpf_htons(ETH_P_IP))
+        return TCX_NEXT;
+
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+        return TCX_NEXT;
+
+    __u32 ip_hdr_len = ip->ihl * 4;
+    if (ip_hdr_len < sizeof(*ip))
+        return TCX_NEXT;
+
+    __u16 src_port = 0, dst_port = 0;
+    __u8 tcp_flags = 0;
+    __u32 l4_offset = sizeof(*eth) + ip_hdr_len;
+    __u32 payload_offset = 0;
+    int emit = 0;
+
+    if (ip->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcp = (void *)ip + ip_hdr_len;
+        if ((void *)(tcp + 1) > data_end)
+            return TCX_NEXT;
+        src_port = bpf_ntohs(tcp->source);
+        dst_port = bpf_ntohs(tcp->dest);
+        tcp_flags = ((__u8 *)tcp)[13];
+        __u32 tcp_hdr_len = tcp->doff * 4;
+        payload_offset = l4_offset + tcp_hdr_len;
+        // Emit on SYN (new flow) or TLS ClientHello candidate on port 443
+        if ((tcp_flags & 0x02) || dst_port == 443)
+            emit = 1;
+    } else if (ip->protocol == IPPROTO_UDP) {
+        struct udphdr *udp = (void *)ip + ip_hdr_len;
+        if ((void *)(udp + 1) > data_end)
+            return TCX_NEXT;
+        src_port = bpf_ntohs(udp->source);
+        dst_port = bpf_ntohs(udp->dest);
+        payload_offset = l4_offset + sizeof(*udp);
+        // Emit on DNS queries (port 53) or non-standard UDP
+        if (dst_port == 53 || dst_port == 443 || dst_port > 1024)
+            emit = 1;
+    }
+
+    if (emit) {
+        struct egress_event *ev = bpf_ringbuf_reserve(&meter_egress_rb, sizeof(*ev), 0);
+        if (ev) {
+            ev->ts_ns = bpf_ktime_get_ns();
+            ev->ifindex = ifindex;
+            ev->src_ip_v4 = ip->saddr;
+            ev->dst_ip_v4 = ip->daddr;
+            ev->src_port = src_port;
+            ev->dst_port = dst_port;
+            ev->proto = ip->protocol;
+            ev->tcp_flags = tcp_flags;
+            ev->pkt_len = skb->len;
+            ev->sample_len = 0;
+
+            if (payload_offset > 0 && payload_offset < skb->len) {
+                __u32 avail = skb->len - payload_offset;
+                if (avail > PAYLOAD_SAMPLE_LEN)
+                    avail = PAYLOAD_SAMPLE_LEN;
+                asm volatile("" : "+r"(avail));
+                if (avail >= 1 && avail <= PAYLOAD_SAMPLE_LEN) {
+                    if (bpf_skb_load_bytes(skb, payload_offset, ev->payload_sample, avail) == 0) {
+                        ev->sample_len = (__u16)avail;
+                    }
+                }
+            }
+            bpf_ringbuf_submit(ev, 0);
+        }
+    }
+
+    return TCX_NEXT;
+}
+
+SEC("tcx/egress")
+int virtax_meter_rx(struct __sk_buff *skb) {
+    update_tap(skb->ifindex, skb->len, 0);
+    return TCX_NEXT;
+}
+
+SEC("tracepoint/kvm/kvm_entry")
+int virtax_meter_kvm_entry(void *ctx) {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tid = (__u32)pid_tgid;
+    __u64 now = bpf_ktime_get_ns();
+    bpf_map_update_elem(&meter_vcpu_entry, &tid, &now, BPF_ANY);
+    return 0;
+}
+
+SEC("tracepoint/kvm/kvm_exit")
+int virtax_meter_kvm_exit(void *ctx) {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tid = (__u32)pid_tgid;
+    __u32 tgid = (__u32)(pid_tgid >> 32);
+    __u64 *start = bpf_map_lookup_elem(&meter_vcpu_entry, &tid);
+    if (!start)
+        return 0;
+    __u64 now = bpf_ktime_get_ns();
+    __u64 delta = (now > *start) ? (now - *start) : 0;
+
+    struct kvm_counters *c = bpf_map_lookup_elem(&meter_kvm_counters, &tgid);
+    if (!c) {
+        struct kvm_counters init = {
+            .vcpu_run_ns = delta,
+            .vm_exits = 1,
+            .last_entry_ns = *start,
+        };
+        bpf_map_update_elem(&meter_kvm_counters, &tgid, &init, BPF_ANY);
+    } else {
+        __sync_fetch_and_add(&c->vcpu_run_ns, delta);
+        __sync_fetch_and_add(&c->vm_exits, 1);
+        c->last_entry_ns = *start;
+    }
+    return 0;
+}
+
+char LICENSE[] SEC("license") = "GPL";
