@@ -203,3 +203,29 @@ pub struct KvmExitReasonCount {
     pub label: String,
     pub count: u64,
 }
+
+/// Host-measured per-microVM compute & block-IO resource metrics sampled from
+/// Linux \`/proc/<pid>/{stat,status,io}\` and cgroupv2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeMetrics {
+    #[serde(default)]
+    pub cpu_usage_us: u64,
+    #[serde(default)]
+    pub mem_rss_bytes: u64,
+    #[serde(default)]
+    pub mem_peak_bytes: u64,
+    #[serde(default)]
+    pub io_read_bytes: u64,
+    #[serde(default)]
+    pub io_write_bytes: u64,
+}
+
+impl ComputeMetrics {
+    pub fn add_assign(&mut self, other: &Self) {
+        self.cpu_usage_us = self.cpu_usage_us.saturating_add(other.cpu_usage_us);
+        self.mem_rss_bytes = self.mem_rss_bytes.saturating_add(other.mem_rss_bytes);
+        self.mem_peak_bytes = self.mem_peak_bytes.saturating_add(other.mem_peak_bytes);
+        self.io_read_bytes = self.io_read_bytes.saturating_add(other.io_read_bytes);
+        self.io_write_bytes = self.io_write_bytes.saturating_add(other.io_write_bytes);
+    }
+}

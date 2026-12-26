@@ -3,17 +3,22 @@ mod bpf_ffi;
 use bpf_ffi::LiveBpf;
 use meter_common::sha256::{resume_audit_chain, seal_audit_record, verify_audit_log};
 use meter_common::{
-    EgressEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT, REASON_RATE_LIMITED, virtax_tap_name,
+    EgressEventRaw, FLOW_DIR_INGRESS, FlowEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT,
+    REASON_RATE_LIMITED, constant_time_eq, flow_action_label, virtax_tap_name,
 };
 use meter_core::ledger::LineageLedger;
 use meter_core::metrics::{render_billing_tree, render_prometheus};
-use meter_core::model::{EgressAuditRecord, MachineIdentity, PolicyMode, RateLimit, RawSample};
-use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
-use meter_hub::http_client::{http_request, join_url};
-use meter_hub::model::{
-    AuditHead, BpfProgStat, FleetDesiredPolicy, IngestResponse, WorkerIngestPayload,
-    WorkerVmSnapshot,
+use meter_core::model::{
+    ComputeMetrics, EgressAuditRecord, MachineIdentity, PolicyMode, RateLimit, RawSample,
 };
+use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
+use meter_core::proc_metrics::sample_process_compute;
+use meter_hub::http_client::{http_request_with_auth, join_url};
+use meter_hub::model::{
+    AuditHead, BpfProgStat, FleetDesiredPolicy, FleetFlowEvent, IngestResponse, PricingConfig,
+    WorkerIngestPayload, WorkerVmSnapshot,
+};
+use meter_hub::server::HubConfig;
 use meter_services::{GuestHook, handle_guest_hook};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -32,6 +37,8 @@ struct DaemonState {
     ledger: LineageLedger,
     policy: EgressPolicy,
     recent_audit: VecDeque<EgressAuditRecord>,
+    recent_flows: VecDeque<FleetFlowEvent>,
+    machine_compute: BTreeMap<String, ComputeMetrics>,
     audit_log_path: String,
     known_points: BTreeSet<String>,
     machine_phases: BTreeMap<String, String>,
@@ -93,6 +100,56 @@ fn run_vx_json(vx_bin: &str, args: &[&str]) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&output.stdout).ok()
+}
+
+unsafe extern "C" fn on_flow_event(ev_ptr: *const FlowEventRaw, user_data: *mut c_void) {
+    if ev_ptr.is_null() || user_data.is_null() {
+        return;
+    }
+    let ev = unsafe { &*ev_ptr };
+    let shared = unsafe { &*(user_data as *const Arc<Mutex<DaemonState>>) };
+    let Ok(mut st) = shared.lock() else {
+        return;
+    };
+    let Some(id) = st.ledger.machine_by_ifindex(ev.ifindex).cloned() else {
+        return;
+    };
+    let src_ip = Ipv4Addr::from(u32::from_be(ev.src_ip)).to_string();
+    let dst_ip = Ipv4Addr::from(u32::from_be(ev.dst_ip)).to_string();
+    let proto = match ev.proto {
+        6 => "TCP",
+        17 => "UDP",
+        1 => "ICMP",
+        _ => "OTHER",
+    }
+    .to_owned();
+    let direction = if ev.direction == FLOW_DIR_INGRESS {
+        "ingress"
+    } else {
+        "egress"
+    }
+    .to_owned();
+    let lineage_root = st.ledger.lineage_root(&id.machine_id);
+    let flow = FleetFlowEvent {
+        ts_ms: now_ms(),
+        node_id: st.node_id.clone(),
+        machine_id: id.machine_id,
+        vm_name: id.name,
+        lineage_root,
+        src_ip,
+        dst_ip,
+        src_port: ev.src_port,
+        dst_port: ev.dst_port,
+        bytes: ev.bytes,
+        proto,
+        direction,
+        action: flow_action_label(ev.action).to_owned(),
+        detail: None,
+    };
+    if st.recent_flows.len() >= 500 {
+        st.recent_flows.pop_front();
+    }
+    st.recent_flows.push_back(flow);
 }
 
 unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *mut c_void) {
@@ -275,6 +332,7 @@ fn build_snapshot_json(st: &DaemonState) -> Value {
                 "kvm_exit_top3": st.ledger.top_kvm_exit_reasons(&id.machine_id, 3),
                 "epoch_count": epochs.len(),
                 "totals": totals,
+                "compute": st.machine_compute.get(&id.machine_id).copied().unwrap_or_default(),
             })
         })
         .collect();
@@ -289,6 +347,7 @@ fn build_snapshot_json(st: &DaemonState) -> Value {
             "denied_ports": st.policy.denied_ports,
         },
         "recent_audit": st.recent_audit,
+        "recent_flows": st.recent_flows,
         "audit_chain": {
             "algorithm": "sha256",
             "records": st.audit_records,
@@ -298,7 +357,28 @@ fn build_snapshot_json(st: &DaemonState) -> Value {
     })
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+struct HttpReq {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    auth_header: Option<String>,
+    body: String,
+}
+
+fn check_bearer_auth(expected: Option<&str>, header: Option<&str>) -> bool {
+    let Some(secret) = expected.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(hdr) = header else {
+        return false;
+    };
+    let Some(tok) = hdr.strip_prefix("Bearer ").or_else(|| hdr.strip_prefix("bearer ")) else {
+        return false;
+    };
+    constant_time_eq(tok.trim().as_bytes(), secret.as_bytes())
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpReq> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -322,20 +402,32 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let raw_path = parts.next()?.to_owned();
-    let path = raw_path.split('?').next().unwrap_or(&raw_path).to_owned();
-
-    let content_len: usize = header_str
-        .lines()
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.eq_ignore_ascii_case("content-length") {
-                v.trim().parse().ok()
-            } else {
-                None
+    let mut query = BTreeMap::new();
+    let path = match raw_path.split_once('?') {
+        Some((p, q)) => {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if !k.is_empty() {
+                        query.insert(k.to_owned(), v.to_owned());
+                    }
+                }
             }
-        })
-        .unwrap_or(0)
-        .min(65536);
+            p.to_owned()
+        }
+        None => raw_path,
+    };
+
+    let mut content_len: usize = 0;
+    let mut auth_header = None;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0).min(65536);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_owned());
+            }
+        }
+    }
 
     while buf.len() < hdr_end + content_len {
         let n = stream.read(&mut chunk).ok()?;
@@ -347,17 +439,25 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
 
     let body_end = (hdr_end + content_len).min(buf.len());
     let body = String::from_utf8_lossy(&buf[hdr_end..body_end]).to_string();
-    Some((method, path, body))
+    Some(HttpReq {
+        method,
+        path,
+        query,
+        auth_header,
+        body,
+    })
 }
 
 fn handle_http_client(
     mut stream: TcpStream,
     state: Arc<Mutex<DaemonState>>,
     bpf: Arc<LiveBpf>,
+    auth_token: Arc<Option<String>>,
 ) {
-    let Some((method, path, req_body)) = read_http_request(&mut stream) else {
+    let Some(req) = read_http_request(&mut stream) else {
         return;
     };
+    let HttpReq { method, path, query, auth_header, body: req_body } = req;
 
     if method == "GET" && path == "/events" {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -379,6 +479,18 @@ fn handle_http_client(
         return;
     }
 
+    if path.starts_with("/policy") && (method == "POST" || method == "DELETE")
+        && !check_bearer_auth(auth_token.as_deref(), auth_header.as_deref())
+    {
+        let body = r#"{"error":"unauthorized"}"#.to_owned() + "\n";
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
     let (status, content_type, body) = match (method.as_str(), path.as_str()) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.to_owned()),
         ("GET", "/metrics") => {
@@ -388,6 +500,25 @@ fn handle_http_client(
         ("GET", "/bill") => {
             let st = state.lock().unwrap();
             ("200 OK", "text/plain; charset=utf-8", render_billing_tree(&st.ledger))
+        }
+        ("GET", "/flows") => {
+            let st = state.lock().unwrap();
+            let vm_id = query.get("vm_id").map(String::as_str);
+            let action = query.get("action").map(String::as_str);
+            let flows: Vec<&FleetFlowEvent> = st
+                .recent_flows
+                .iter()
+                .rev()
+                .filter(|f| {
+                    vm_id.is_none_or(|v| f.machine_id == v || f.lineage_root == v)
+                        && action.is_none_or(|a| f.action.eq_ignore_ascii_case(a))
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_string_pretty(&flows).unwrap_or_default() + "\n",
+            )
         }
         ("GET", "/audit") => {
             let st = state.lock().unwrap();
@@ -761,7 +892,7 @@ fn handle_http_client(
             (
                 "200 OK",
                 "application/json",
-                json!({"status": "ok", "role": "worker", "version": "0.4.0", "node_id": st.node_id, "policy_epoch": st.policy_epoch}).to_string() + "\n",
+                json!({"status": "ok", "role": "worker", "version": "0.5.0", "node_id": st.node_id, "policy_epoch": st.policy_epoch}).to_string() + "\n",
             )
         }
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
@@ -1005,6 +1136,8 @@ fn reconcile_once(
                     if !reasons.is_empty() {
                         let _ = st.ledger.set_kvm_exit_reasons(mid, &reasons);
                     }
+                    let compute = sample_process_compute(p);
+                    st.machine_compute.insert(mid.to_owned(), compute);
                 }
                 let _ = st.ledger.record_sample(
                     mid,
@@ -1124,6 +1257,7 @@ fn build_ingest_payload(
                 throttled_pkts: totals.tx_throttled_packets,
                 egress_flows: totals.egress_flows,
                 egress_anomalies: totals.egress_anomalies,
+                compute: st.machine_compute.get(&id.machine_id).copied().unwrap_or_default(),
                 mode: st.ledger.policy_mode(&id.machine_id).as_str().to_owned(),
                 rate_limit: st.ledger.rate_limit(&id.machine_id),
                 active,
@@ -1144,6 +1278,7 @@ fn build_ingest_payload(
             seq: st.audit_records,
             chain_hash: st.audit_head_hash.clone(),
         },
+        flows: st.recent_flows.iter().rev().take(64).cloned().collect(),
     }
 }
 
@@ -1211,6 +1346,7 @@ fn run_live_daemon(args: &[String]) {
     let mut agent_url: Option<String> = None;
     let mut push_interval_ms: u64 = 1000;
     let mut worker_filter: Option<String> = None;
+    let mut auth_token: Option<String> = std::env::var("VIRTAX_METER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
 
     let mut i = 0;
     while i < args.len() {
@@ -1230,6 +1366,7 @@ fn run_live_daemon(args: &[String]) {
                 i += 2;
             }
             "--worker-filter" if i + 1 < args.len() => { worker_filter = Some(args[i + 1].clone()); i += 2; }
+            "--auth-token" if i + 1 < args.len() => { auth_token = Some(args[i + 1].clone()); i += 2; }
             "--enforce" => { default_mode = PolicyMode::Enforce; i += 1; }
             _ => { i += 1; }
         }
@@ -1249,6 +1386,8 @@ fn run_live_daemon(args: &[String]) {
         ledger: LineageLedger::with_default_policy_mode(default_mode),
         policy: policy.clone(),
         recent_audit: VecDeque::new(),
+        recent_flows: VecDeque::new(),
+        machine_compute: BTreeMap::new(),
         audit_log_path: audit_log.clone(),
         known_points: BTreeSet::new(),
         machine_phases: BTreeMap::new(),
@@ -1265,23 +1404,28 @@ fn run_live_daemon(args: &[String]) {
     // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
     let cb_ptr = Box::into_raw(Box::new(Arc::clone(&state))) as *mut c_void;
     let bpf = Arc::new(LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object"));
+    bpf.set_flow_cb(on_flow_event, cb_ptr);
     sync_policy_maps_initial(&bpf, &policy);
+    let auth_arc = Arc::new(auth_token.filter(|s| !s.is_empty()));
     eprintln!(
-        "[virtax-meter] v0.4.0 node={node_id} loaded eBPF {bpf_obj} + KVM tracepoints + LPM Trie policy + token-bucket rate limiter (default_mode={})",
-        default_mode.as_str()
+        "[virtax-meter] v0.5.0 node={node_id} loaded eBPF {bpf_obj} + flow_events RingBuffer + /proc compute sampler + KVM tracepoints + LPM Trie policy + token-bucket rate limiter (default_mode={}, auth={})",
+        default_mode.as_str(),
+        if auth_arc.is_some() { "bearer" } else { "open" }
     );
 
     // Start multi-threaded HTTP server (/, /events SSE, /policy*, /metrics, /bill, /audit, /health)
     let http_state = Arc::clone(&state);
     let http_bpf = Arc::clone(&bpf);
+    let http_auth = Arc::clone(&auth_arc);
     let listener = TcpListener::bind(&listen).expect("bind HTTP server");
-    eprintln!("[virtax-meter] HTTP console & API listening on http://{listen} (/, /events, /policy, /policy/block, /policy/ratelimit, /metrics, /bill, /audit, /audit/verify)");
+    eprintln!("[virtax-meter] HTTP console & API listening on http://{listen} (/, /events, /flows, /policy, /policy/block, /policy/ratelimit, /metrics, /bill, /audit, /audit/verify)");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let st = Arc::clone(&http_state);
             let b = Arc::clone(&http_bpf);
+            let a = Arc::clone(&http_auth);
             std::thread::spawn(move || {
-                handle_http_client(stream, st, b);
+                handle_http_client(stream, st, b, a);
             });
         }
     });
@@ -1290,6 +1434,7 @@ fn run_live_daemon(args: &[String]) {
     if let Some(hub) = hub_url {
         let push_state = Arc::clone(&state);
         let push_bpf = Arc::clone(&bpf);
+        let push_auth = Arc::clone(&auth_arc);
         let kernel_ver = read_kernel_version();
         let ingest_url = join_url(&hub, "/fleet/ingest");
         eprintln!(
@@ -1302,7 +1447,7 @@ fn run_live_daemon(args: &[String]) {
                     build_ingest_payload(&st, &resolved_agent_url, &kernel_ver)
                 };
                 if let Ok(body) = serde_json::to_string(&payload) {
-                    if let Ok((200, resp_body)) = http_request("POST", &ingest_url, Some(&body), 2500) {
+                    if let Ok((200, resp_body)) = http_request_with_auth("POST", &ingest_url, Some(&body), push_auth.as_deref(), 2500) {
                         if let Ok(resp) = serde_json::from_str::<IngestResponse>(&resp_body) {
                             if let Some(dp) = resp.desired_policy {
                                 let mut st = push_state.lock().unwrap();
@@ -1329,16 +1474,210 @@ fn run_live_daemon(args: &[String]) {
 
 fn run_hub_cmd(args: &[String]) {
     let mut listen = "0.0.0.0:9110".to_owned();
+    let mut pricing = PricingConfig::default();
+    let mut auth_token: Option<String> =
+        std::env::var("VIRTAX_METER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--listen" if i + 1 < args.len() => { listen = args[i + 1].clone(); i += 2; }
+            "--auth-token" if i + 1 < args.len() => { auth_token = Some(args[i + 1].clone()); i += 2; }
+            "--price-vcpu-hr" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() { pricing.price_vcpu_hr = v; }
+                i += 2;
+            }
+            "--price-gib-hr" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() { pricing.price_gib_hr = v; }
+                i += 2;
+            }
+            "--price-egress-gb" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() { pricing.price_egress_gb = v; }
+                i += 2;
+            }
             _ => { i += 1; }
         }
     }
-    if let Err(e) = meter_hub::server::run_hub_server(&listen) {
+    let cfg = HubConfig {
+        listen,
+        pricing,
+        auth_token,
+    };
+    if let Err(e) = meter_hub::server::run_hub_server_with_config(cfg) {
         eprintln!("[virtax-meter-hub] fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+fn normalize_hub_url(raw: &str) -> String {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_owned()
+    } else {
+        format!("http://{raw}")
+    }
+}
+
+fn run_fleet_flows_cmd(args: &[String]) {
+    let mut hub = "http://127.0.0.1:9110".to_owned();
+    let mut node: Option<String> = None;
+    let mut vm: Option<String> = None;
+    let mut action: Option<String> = None;
+    let mut auth: Option<String> =
+        std::env::var("VIRTAX_METER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hub" if i + 1 < args.len() => { hub = normalize_hub_url(&args[i + 1]); i += 2; }
+            "--node" if i + 1 < args.len() => { node = Some(args[i + 1].clone()); i += 2; }
+            "--vm" if i + 1 < args.len() => { vm = Some(args[i + 1].clone()); i += 2; }
+            "--action" if i + 1 < args.len() => { action = Some(args[i + 1].clone()); i += 2; }
+            "--auth-token" if i + 1 < args.len() => { auth = Some(args[i + 1].clone()); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let mut params = Vec::new();
+    if let Some(n) = node { params.push(format!("node_id={n}")); }
+    if let Some(v) = vm { params.push(format!("vm_id={v}")); }
+    if let Some(a) = action { params.push(format!("action={a}")); }
+    let path = if params.is_empty() {
+        "/fleet/flows".to_owned()
+    } else {
+        format!("/fleet/flows?{}", params.join("&"))
+    };
+    let url = join_url(&hub, &path);
+    match http_request_with_auth("GET", &url, None, auth.as_deref(), 3000) {
+        Ok((code, body)) if (200..300).contains(&code) => print!("{body}"),
+        Ok((code, body)) => { eprintln!("HTTP {code}: {body}"); std::process::exit(1); }
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+    }
+}
+
+fn run_fleet_quota_cmd(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let mut hub = "http://127.0.0.1:9110".to_owned();
+    let mut lineage = String::new();
+    let mut max_egress: Option<u64> = None;
+    let mut max_cost: Option<f64> = None;
+    let mut action = "quarantine".to_owned();
+    let mut throttle_bps: Option<u64> = None;
+    let mut auth: Option<String> =
+        std::env::var("VIRTAX_METER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hub" if i + 1 < args.len() => { hub = normalize_hub_url(&args[i + 1]); i += 2; }
+            "--lineage" | "--lineage-root" if i + 1 < args.len() => { lineage = args[i + 1].clone(); i += 2; }
+            "--max-egress" | "--max-egress-bytes" if i + 1 < args.len() => {
+                max_egress = args[i + 1].parse().ok(); i += 2;
+            }
+            "--max-cost" | "--max-cost-usd" if i + 1 < args.len() => {
+                max_cost = args[i + 1].parse().ok(); i += 2;
+            }
+            "--action" if i + 1 < args.len() => { action = args[i + 1].clone(); i += 2; }
+            "--throttle-bps" if i + 1 < args.len() => {
+                throttle_bps = args[i + 1].parse().ok(); i += 2;
+            }
+            "--auth-token" if i + 1 < args.len() => { auth = Some(args[i + 1].clone()); i += 2; }
+            other if !other.starts_with("--") && lineage.is_empty() => {
+                lineage = other.to_owned(); i += 1;
+            }
+            _ => { i += 1; }
+        }
+    }
+
+    let res = match sub {
+        "list" => http_request_with_auth("GET", &join_url(&hub, "/fleet/quota"), None, auth.as_deref(), 3000),
+        "set" => {
+            if lineage.is_empty() || (max_egress.is_none() && max_cost.is_none()) {
+                eprintln!("usage: virtax-meter fleet-quota set --hub <url> --lineage <root> [--max-egress <bytes>] [--max-cost <usd>] [--action quarantine|throttle] [--throttle-bps <bps>]");
+                std::process::exit(2);
+            }
+            let body = json!({
+                "lineage_root": lineage,
+                "max_egress_bytes": max_egress,
+                "max_cost_usd": max_cost,
+                "action": action,
+                "throttle_bps": throttle_bps,
+            })
+            .to_string();
+            http_request_with_auth("POST", &join_url(&hub, "/fleet/quota"), Some(&body), auth.as_deref(), 3000)
+        }
+        "delete" | "del" => {
+            if lineage.is_empty() {
+                eprintln!("usage: virtax-meter fleet-quota delete --hub <url> --lineage <root>");
+                std::process::exit(2);
+            }
+            let path = format!("/fleet/quota/{lineage}");
+            http_request_with_auth("DELETE", &join_url(&hub, &path), None, auth.as_deref(), 3000)
+        }
+        other => {
+            eprintln!("unknown fleet-quota subcommand '{other}' (expected set | list | delete)");
+            std::process::exit(2);
+        }
+    };
+
+    match res {
+        Ok((code, body)) if (200..300).contains(&code) => print!("{body}"),
+        Ok((code, body)) => { eprintln!("HTTP {code}: {body}"); std::process::exit(1); }
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+    }
+}
+
+fn run_fleet_bill_cmd(args: &[String]) {
+    let mut hub = "http://127.0.0.1:9110".to_owned();
+    let mut raw_json = false;
+    let mut auth: Option<String> =
+        std::env::var("VIRTAX_METER_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hub" if i + 1 < args.len() => { hub = normalize_hub_url(&args[i + 1]); i += 2; }
+            "--json" => { raw_json = true; i += 1; }
+            "--auth-token" if i + 1 < args.len() => { auth = Some(args[i + 1].clone()); i += 2; }
+            other if !other.starts_with("--") => { hub = normalize_hub_url(other); i += 1; }
+            _ => { i += 1; }
+        }
+    }
+    match http_request_with_auth("GET", &join_url(&hub, "/fleet/bill"), None, auth.as_deref(), 3000) {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            if raw_json {
+                print!("{body}");
+                return;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                println!(
+                    "Fleet Billing Summary | nodes={}/{} online | VMs={} | lineages={} | total_usd=${:.6}",
+                    v["online_nodes"].as_u64().unwrap_or(0),
+                    v["node_count"].as_u64().unwrap_or(0),
+                    v["machine_count"].as_u64().unwrap_or(0),
+                    v["lineage_count"].as_u64().unwrap_or(0),
+                    v["cost_usd"]["total_usd"].as_f64().unwrap_or(0.0),
+                );
+                println!("{:<18} {:<10} {:<18} {:>10} {:>10} {:>10} {:>11}", "LINEAGE_ROOT", "TENANT", "NODES", "CPU_US", "RSS_BYTES", "TX_BYTES", "COST_USD");
+                if let Some(arr) = v["by_lineage"].as_array() {
+                    for lin in arr {
+                        let nodes: Vec<&str> = lin["nodes_seen"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        println!(
+                            "{:<18} {:<10} {:<18} {:>10} {:>10} {:>10} ${:>10.6}",
+                            lin["lineage_root"].as_str().unwrap_or("-"),
+                            lin["tenant"].as_str().unwrap_or("-"),
+                            nodes.join(","),
+                            lin["totals"]["compute"]["cpu_usage_us"].as_u64().unwrap_or(0),
+                            lin["totals"]["compute"]["mem_rss_bytes"].as_u64().unwrap_or(0),
+                            lin["totals"]["tx_bytes"].as_u64().unwrap_or(0),
+                            lin["cost_usd"]["total_usd"].as_f64().unwrap_or(0.0),
+                        );
+                    }
+                }
+            } else {
+                print!("{body}");
+            }
+        }
+        Ok((code, body)) => { eprintln!("HTTP {code}: {body}"); std::process::exit(1); }
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
     }
 }
 
@@ -1434,13 +1773,9 @@ fn main() {
             }
         }
         "hub" => run_hub_cmd(&args[2..]),
-        "fleet-bill" => {
-            let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9110");
-            match http_get(addr, "/fleet/bill") {
-                Ok(body) => print!("{body}"),
-                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
-            }
-        }
+        "fleet-bill" => run_fleet_bill_cmd(&args[2..]),
+        "fleet-flows" => run_fleet_flows_cmd(&args[2..]),
+        "fleet-quota" => run_fleet_quota_cmd(&args[2..]),
         "fleet-verify" => {
             let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9110");
             match http_get(addr, "/fleet/audit/verify") {
@@ -1450,8 +1785,23 @@ fn main() {
         }
         "guest-hook" => run_guest_hook_cmd(&args[2..]),
         _ => {
-            eprintln!("virtax-meter v0.4.0 commands: hub | run | bill | audit | watch | verify-audit <path> | fleet-bill | fleet-verify | guest-hook");
+            eprintln!("virtax-meter v0.5.0 commands: hub | run | bill | audit | watch | verify-audit <path> | fleet-bill | fleet-flows | fleet-quota <set|list|delete> | fleet-verify | guest-hook");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_auth_and_hub_url_normalization() {
+        assert!(check_bearer_auth(None, None));
+        assert!(!check_bearer_auth(Some("tok123"), None));
+        assert!(!check_bearer_auth(Some("tok123"), Some("Bearer wrong")));
+        assert!(check_bearer_auth(Some("tok123"), Some("Bearer tok123")));
+        assert_eq!(normalize_hub_url("127.0.0.1:9110"), "http://127.0.0.1:9110");
+        assert_eq!(normalize_hub_url("http://10.0.0.1:9110"), "http://10.0.0.1:9110");
     }
 }

@@ -1,4 +1,4 @@
-use meter_core::model::{KvmExitReasonCount, RateLimit};
+use meter_core::model::{ComputeMetrics, KvmExitReasonCount, RateLimit};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -17,6 +17,30 @@ pub struct BpfProgStat {
     pub run_cnt: u64,
     pub run_time_ns: u64,
     pub avg_ns: f64,
+}
+
+/// Real-time kernel RingBuffer flow / policy-drop / autonomous quota-breach event.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetFlowEvent {
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub node_id: String,
+    pub machine_id: String,
+    #[serde(default)]
+    pub vm_name: String,
+    #[serde(default)]
+    pub lineage_root: String,
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub bytes: u32,
+    pub proto: String,
+    pub direction: String,
+    /// One of: "ALLOW_SYN", "DROP_CIDR", "DROP_PORT", "DROP_RATE", "QUOTA_BREACH".
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Per-microVM telemetry snapshot pushed by a worker agent to the Hub.
@@ -53,6 +77,8 @@ pub struct WorkerVmSnapshot {
     #[serde(default)]
     pub egress_anomalies: u64,
     #[serde(default)]
+    pub compute: ComputeMetrics,
+    #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub rate_limit: RateLimit,
@@ -79,6 +105,9 @@ pub struct WorkerIngestPayload {
     pub bpf_prog_stats: Vec<BpfProgStat>,
     #[serde(default)]
     pub audit_head: AuditHead,
+    /// Recent kernel eBPF RingBuffer flow/drop events observed on this worker.
+    #[serde(default)]
+    pub flows: Vec<FleetFlowEvent>,
 }
 
 /// Authoritative fleet policy state pushed to workers or returned on ingest.
@@ -111,6 +140,61 @@ pub struct IngestResponse {
     pub policy_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desired_policy: Option<FleetDesiredPolicy>,
+}
+
+/// Configurable Hub unit pricing in USD.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PricingConfig {
+    pub price_vcpu_hr: f64,
+    pub price_gib_hr: f64,
+    pub price_egress_gb: f64,
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            price_vcpu_hr: 0.04,
+            price_gib_hr: 0.005,
+            price_egress_gb: 0.09,
+        }
+    }
+}
+
+/// Unified USD cost breakdown (compute + memory + egress).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostBreakdown {
+    pub compute_usd: f64,
+    pub memory_usd: f64,
+    pub egress_usd: f64,
+    pub total_usd: f64,
+}
+
+impl PricingConfig {
+    pub fn calculate(&self, counters: &FleetCounters) -> CostBreakdown {
+        let cpu_us = (counters.vcpu_ns / 1_000).max(counters.compute.cpu_usage_us);
+        let cpu_hrs = (cpu_us as f64) / 3_600_000_000.0;
+        let compute_usd = cpu_hrs * self.price_vcpu_hr;
+
+        let mem_gib = (counters.compute.mem_rss_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let mem_secs = ((counters.vcpu_ns as f64) / 1e9).max((counters.compute.cpu_usage_us as f64) / 1e6);
+        let effective_mem_hrs = if counters.compute.mem_rss_bytes > 0 {
+            mem_secs.max(1.0) / 3600.0
+        } else {
+            0.0
+        };
+        let memory_usd = mem_gib * effective_mem_hrs * self.price_gib_hr;
+
+        let egress_gb = (counters.tx_bytes as f64) / 1_000_000_000.0;
+        let egress_usd = egress_gb * self.price_egress_gb;
+
+        let total_usd = compute_usd + memory_usd + egress_usd;
+        CostBreakdown {
+            compute_usd,
+            memory_usd,
+            egress_usd,
+            total_usd,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +242,8 @@ pub struct FleetCounters {
     pub throttled_pkts: u64,
     pub egress_flows: u64,
     pub egress_anomalies: u64,
+    #[serde(default)]
+    pub compute: ComputeMetrics,
 }
 
 impl FleetCounters {
@@ -175,6 +261,7 @@ impl FleetCounters {
         self.throttled_pkts = self.throttled_pkts.saturating_add(vm.throttled_pkts);
         self.egress_flows = self.egress_flows.saturating_add(vm.egress_flows);
         self.egress_anomalies = self.egress_anomalies.saturating_add(vm.egress_anomalies);
+        self.compute.add_assign(&vm.compute);
     }
 
     pub fn add_assign(&mut self, other: &Self) {
@@ -191,10 +278,11 @@ impl FleetCounters {
         self.throttled_pkts = self.throttled_pkts.saturating_add(other.throttled_pkts);
         self.egress_flows = self.egress_flows.saturating_add(other.egress_flows);
         self.egress_anomalies = self.egress_anomalies.saturating_add(other.egress_anomalies);
+        self.compute.add_assign(&other.compute);
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineBill {
     pub machine_id: String,
     pub name: String,
@@ -205,6 +293,7 @@ pub struct MachineBill {
     pub nodes_seen: Vec<String>,
     pub active: bool,
     pub totals: FleetCounters,
+    pub cost_usd: CostBreakdown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,7 +303,7 @@ pub struct LineageNodeContribution {
     pub totals: FleetCounters,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageMember {
     pub machine_id: String,
     pub name: String,
@@ -223,9 +312,10 @@ pub struct LineageMember {
     pub nodes_seen: Vec<String>,
     pub active: bool,
     pub totals: FleetCounters,
+    pub cost_usd: CostBreakdown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageFamilyBill {
     pub lineage_root: String,
     pub root_name: String,
@@ -235,28 +325,89 @@ pub struct LineageFamilyBill {
     pub members: Vec<LineageMember>,
     pub by_node: Vec<LineageNodeContribution>,
     pub totals: FleetCounters,
+    pub cost_usd: CostBreakdown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TenantBill {
     pub tenant: String,
     pub machine_count: usize,
     pub lineage_count: usize,
     pub nodes_seen: Vec<String>,
     pub totals: FleetCounters,
+    pub cost_usd: CostBreakdown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetBillingSummary {
     pub ts_ms: u64,
     pub node_count: usize,
     pub online_nodes: usize,
     pub machine_count: usize,
     pub lineage_count: usize,
+    pub pricing: PricingConfig,
     pub totals: FleetCounters,
+    pub cost_usd: CostBreakdown,
     pub by_tenant: Vec<TenantBill>,
     pub by_machine: Vec<MachineBill>,
     pub by_lineage: Vec<LineageFamilyBill>,
+}
+
+/// Autonomous enforcement action taken when a cross-host lineage breaches its quota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaAction {
+    Quarantine,
+    Throttle,
+}
+
+impl QuotaAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine",
+            Self::Throttle => "throttle",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineageQuotaRequest {
+    pub lineage_root: String,
+    #[serde(default)]
+    pub max_egress_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    pub action: QuotaAction,
+    #[serde(default)]
+    pub throttle_bps: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineageQuotaStatus {
+    pub lineage_root: String,
+    pub max_egress_bytes: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub action: QuotaAction,
+    pub throttle_bps: Option<u64>,
+    pub current_egress_bytes: u64,
+    pub current_cost_usd: f64,
+    pub remaining_egress_bytes: Option<u64>,
+    pub remaining_cost_usd: Option<f64>,
+    pub breached: bool,
+    pub breached_at_ms: Option<u64>,
+    pub breach_reason: Option<String>,
+    pub enforced_policy_epoch: Option<u64>,
+}
+
+/// Internal trigger returned when a lineage transitions from unbreached -> breached.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBreachEvent {
+    pub lineage_root: String,
+    pub action: QuotaAction,
+    pub throttle_bps: u64,
+    pub policy_epoch: u64,
+    pub reason: String,
+    pub audit_hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

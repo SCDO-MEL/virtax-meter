@@ -2,6 +2,7 @@ pub mod ledger;
 pub mod metrics;
 pub mod model;
 pub mod policy;
+pub mod proc_metrics;
 
 #[cfg(test)]
 mod tests {

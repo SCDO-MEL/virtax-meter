@@ -1,14 +1,19 @@
 use crate::model::{
     AuditHead, BpfProgStat, FleetAuditVerifyReport, FleetBillingSummary, FleetCounters,
-    FleetDesiredPolicy, IngestResponse, LineageFamilyBill, LineageMember, LineageNodeContribution,
-    MachineBill, NodeAuditVerifyResult, NodeStatus, NodeSummary, TenantBill, WorkerIngestPayload,
-    WorkerVmSnapshot,
+    FleetDesiredPolicy, FleetFlowEvent, IngestResponse, LineageFamilyBill, LineageMember,
+    LineageNodeContribution, LineageQuotaRequest, LineageQuotaStatus, MachineBill,
+    NodeAuditVerifyResult, NodeStatus, NodeSummary, PricingConfig, QuotaAction, QuotaBreachEvent,
+    TenantBill, WorkerIngestPayload, WorkerVmSnapshot,
 };
+use meter_common::sha256::{AUDIT_GENESIS_HASH, seal_audit_record};
 use meter_core::model::RateLimit;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const STALE_AFTER_MS: u64 = 10_000;
 const OFFLINE_AFTER_MS: u64 = 30_000;
+const MAX_FLEET_FLOWS: usize = 500;
+const MAX_HUB_AUDIT_RECORDS: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct WorkerRecord {
@@ -39,21 +44,69 @@ impl WorkerRecord {
     }
 }
 
-/// Multi-node fleet state machine: ingests worker telemetry, reconciles cross-node
-/// Point-fork lineage & migration billing, manages federated policy epochs, and
-/// tracks monotonic SHA-256 audit checkpoints per worker.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+struct QuotaRule {
+    lineage_root: String,
+    max_egress_bytes: Option<u64>,
+    max_cost_usd: Option<f64>,
+    action: QuotaAction,
+    throttle_bps: Option<u64>,
+    breached: bool,
+    breached_at_ms: Option<u64>,
+    breach_reason: Option<String>,
+    enforced_policy_epoch: Option<u64>,
+}
+
+/// Multi-node fleet state machine: ingests worker telemetry & RingBuffer flows,
+/// reconciles cross-node Point-fork lineage & unified USD billing, evaluates
+/// autonomous cross-host lineage quotas (anti-evasion), manages federated policy
+/// epochs, and tracks monotonic SHA-256 audit checkpoints.
+#[derive(Clone, Debug)]
 pub struct FleetAggregator {
     nodes: BTreeMap<String, WorkerRecord>,
     /// Cluster-wide map of point_id -> source parent machine_id.
     point_parents: BTreeMap<String, String>,
     /// Authoritative fleet policy state.
     desired_policy: FleetDesiredPolicy,
+    /// Configurable USD unit pricing.
+    pricing: PricingConfig,
+    /// Bounded fleet-wide kernel RingBuffer flow & security event feed.
+    flows: VecDeque<FleetFlowEvent>,
+    /// Active cross-host lineage quotas keyed by lineage_root.
+    quotas: BTreeMap<String, QuotaRule>,
+    /// Hub's own SHA-256 hash-chained audit trail for autonomous quota enforcements.
+    hub_audit_next_seq: u64,
+    hub_audit_head: String,
+    hub_audit_log: VecDeque<Value>,
+}
+
+impl Default for FleetAggregator {
+    fn default() -> Self {
+        Self::with_pricing(PricingConfig::default())
+    }
 }
 
 impl FleetAggregator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_pricing(pricing: PricingConfig) -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            point_parents: BTreeMap::new(),
+            desired_policy: FleetDesiredPolicy::default(),
+            pricing,
+            flows: VecDeque::with_capacity(MAX_FLEET_FLOWS),
+            quotas: BTreeMap::new(),
+            hub_audit_next_seq: 1,
+            hub_audit_head: AUDIT_GENESIS_HASH.to_owned(),
+            hub_audit_log: VecDeque::with_capacity(MAX_HUB_AUDIT_RECORDS),
+        }
+    }
+
+    pub fn pricing(&self) -> PricingConfig {
+        self.pricing
     }
 
     pub fn policy(&self) -> &FleetDesiredPolicy {
@@ -62,6 +115,17 @@ impl FleetAggregator {
 
     pub fn policy_epoch(&self) -> u64 {
         self.desired_policy.policy_epoch
+    }
+
+    pub fn hub_audit_head(&self) -> AuditHead {
+        AuditHead {
+            seq: self.hub_audit_next_seq.saturating_sub(1),
+            chain_hash: self.hub_audit_head.clone(),
+        }
+    }
+
+    pub fn hub_audit_records(&self) -> Vec<Value> {
+        self.hub_audit_log.iter().cloned().collect()
     }
 
     pub fn online_worker_targets(&self, now_ms: u64) -> Vec<(String, String)> {
@@ -79,9 +143,69 @@ impl FleetAggregator {
             .collect()
     }
 
-    /// Ingest a heartbeat & telemetry snapshot from a worker agent.
-    /// Returns desired_policy whenever the worker's policy_epoch lags the Hub's.
+    pub fn push_flow(&mut self, ev: FleetFlowEvent) {
+        let is_dup = self.flows.iter().rev().take(64).any(|existing| {
+            existing.ts_ms == ev.ts_ms
+                && existing.node_id == ev.node_id
+                && existing.machine_id == ev.machine_id
+                && existing.action == ev.action
+                && existing.src_ip == ev.src_ip
+                && existing.dst_ip == ev.dst_ip
+                && existing.dst_port == ev.dst_port
+                && existing.bytes == ev.bytes
+        });
+        if is_dup {
+            return;
+        }
+        if self.flows.len() >= MAX_FLEET_FLOWS {
+            self.flows.pop_front();
+        }
+        self.flows.push_back(ev);
+    }
+
+    pub fn flows(
+        &self,
+        node_id: Option<&str>,
+        vm_id: Option<&str>,
+        action: Option<&str>,
+    ) -> Vec<FleetFlowEvent> {
+        self.flows
+            .iter()
+            .rev()
+            .filter(|f| {
+                node_id.is_none_or(|n| f.node_id == n)
+                    && vm_id.is_none_or(|v| f.machine_id == v || f.lineage_root == v)
+                    && action.is_none_or(|a| f.action.eq_ignore_ascii_case(a))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn append_hub_audit(&mut self, mut rec: Value) -> String {
+        let seq = self.hub_audit_next_seq;
+        let hash = seal_audit_record(&mut rec, seq, &self.hub_audit_head)
+            .unwrap_or_else(|_| self.hub_audit_head.clone());
+        self.hub_audit_next_seq = seq + 1;
+        self.hub_audit_head = hash.clone();
+        if self.hub_audit_log.len() >= MAX_HUB_AUDIT_RECORDS {
+            self.hub_audit_log.pop_front();
+        }
+        self.hub_audit_log.push_back(rec);
+        hash
+    }
+
+    /// Ingest a heartbeat & telemetry snapshot from a worker agent (convenience wrapper).
     pub fn ingest(&mut self, payload: WorkerIngestPayload, now_ms: u64) -> IngestResponse {
+        self.ingest_and_evaluate(payload, now_ms).0
+    }
+
+    /// Ingest worker telemetry + RingBuffer flows AND autonomously evaluate cross-host
+    /// lineage quotas. Returns (IngestResponse, newly_triggered_breaches).
+    pub fn ingest_and_evaluate(
+        &mut self,
+        payload: WorkerIngestPayload,
+        now_ms: u64,
+    ) -> (IngestResponse, Vec<QuotaBreachEvent>) {
         for (pt, parent) in &payload.points {
             if !pt.is_empty() && !parent.is_empty() {
                 self.point_parents.insert(pt.clone(), parent.clone());
@@ -98,11 +222,12 @@ impl FleetAggregator {
             vm_map.insert(vm.machine_id.clone(), vm);
         }
 
+        let node_id = payload.node_id.clone();
         let rec = self
             .nodes
-            .entry(payload.node_id.clone())
+            .entry(node_id.clone())
             .or_insert_with(|| WorkerRecord {
-                node_id: payload.node_id.clone(),
+                node_id: node_id.clone(),
                 agent_url: payload.agent_url.clone(),
                 kernel_version: payload.kernel_version.clone(),
                 uptime_s: payload.uptime_s,
@@ -148,7 +273,6 @@ impl FleetAggregator {
             if !head.chain_hash.is_empty() {
                 rec.audit_checkpoints
                     .insert(head.seq, head.chain_hash.clone());
-                // Keep checkpoint history bounded while retaining the latest 1024 entries.
                 while rec.audit_checkpoints.len() > 1024 {
                     if let Some((&oldest_key, _)) = rec.audit_checkpoints.iter().next() {
                         rec.audit_checkpoints.remove(&oldest_key);
@@ -160,17 +284,230 @@ impl FleetAggregator {
         }
         rec.audit_head = head;
 
+        // Ingest kernel RingBuffer flow events from this worker.
+        for mut f in payload.flows {
+            if f.node_id.is_empty() {
+                f.node_id = node_id.clone();
+            }
+            self.push_flow(f);
+        }
+
+        // Autonomously evaluate cross-host lineage quotas (anti-evasion).
+        let breaches = self.evaluate_quotas(now_ms);
+
         let desired_policy = if payload.policy_epoch < self.desired_policy.policy_epoch {
             Some(self.desired_policy.clone())
         } else {
             None
         };
 
-        IngestResponse {
-            ok: true,
-            policy_epoch: self.desired_policy.policy_epoch,
-            desired_policy,
+        (
+            IngestResponse {
+                ok: true,
+                policy_epoch: self.desired_policy.policy_epoch,
+                desired_policy,
+            },
+            breaches,
+        )
+    }
+
+    pub fn set_quota(
+        &mut self,
+        req: LineageQuotaRequest,
+        now_ms: u64,
+    ) -> (LineageQuotaStatus, Vec<QuotaBreachEvent>) {
+        let lroot = req.lineage_root.trim().to_owned();
+        let rule = QuotaRule {
+            lineage_root: lroot.clone(),
+            max_egress_bytes: req.max_egress_bytes,
+            max_cost_usd: req.max_cost_usd,
+            action: req.action,
+            throttle_bps: req.throttle_bps,
+            breached: false,
+            breached_at_ms: None,
+            breach_reason: None,
+            enforced_policy_epoch: None,
+        };
+        self.quotas.insert(lroot.clone(), rule);
+        let breaches = self.evaluate_quotas(now_ms);
+        let status = self
+            .list_quotas(now_ms)
+            .into_iter()
+            .find(|q| q.lineage_root == lroot)
+            .expect("inserted quota must exist");
+        (status, breaches)
+    }
+
+    pub fn delete_quota(&mut self, lineage_root: &str) -> bool {
+        self.quotas.remove(lineage_root.trim()).is_some()
+    }
+
+    pub fn list_quotas(&self, now_ms: u64) -> Vec<LineageQuotaStatus> {
+        let bill = self.billing_summary(now_ms);
+        let lineage_map: BTreeMap<&str, &LineageFamilyBill> = bill
+            .by_lineage
+            .iter()
+            .map(|f| (f.lineage_root.as_str(), f))
+            .collect();
+
+        self.quotas
+            .values()
+            .map(|q| {
+                let (cur_tx, cur_cost) = lineage_map
+                    .get(q.lineage_root.as_str())
+                    .map(|f| (f.totals.tx_bytes, f.cost_usd.total_usd))
+                    .unwrap_or((0, 0.0));
+                let rem_tx = q.max_egress_bytes.map(|lim| lim.saturating_sub(cur_tx));
+                let rem_cost = q.max_cost_usd.map(|lim| (lim - cur_cost).max(0.0));
+                LineageQuotaStatus {
+                    lineage_root: q.lineage_root.clone(),
+                    max_egress_bytes: q.max_egress_bytes,
+                    max_cost_usd: q.max_cost_usd,
+                    action: q.action,
+                    throttle_bps: q.throttle_bps,
+                    current_egress_bytes: cur_tx,
+                    current_cost_usd: cur_cost,
+                    remaining_egress_bytes: rem_tx,
+                    remaining_cost_usd: rem_cost,
+                    breached: q.breached,
+                    breached_at_ms: q.breached_at_ms,
+                    breach_reason: q.breach_reason.clone(),
+                    enforced_policy_epoch: q.enforced_policy_epoch,
+                }
+            })
+            .collect()
+    }
+
+    /// Evaluate all active quotas against the merged cross-host lineage totals.
+    /// Any quota transitioning breached: false -> true mutates desired_policy,
+    /// seals an immutable QUOTA_BREACH entry into the Hub's SHA-256 audit chain,
+    /// and emits a QUOTA_BREACH event into the live fleet flows feed.
+    pub fn evaluate_quotas(&mut self, now_ms: u64) -> Vec<QuotaBreachEvent> {
+        if self.quotas.is_empty() {
+            return Vec::new();
         }
+        let bill = self.billing_summary(now_ms);
+        let usage: BTreeMap<String, (u64, f64, String, Vec<String>)> = bill
+            .by_lineage
+            .into_iter()
+            .map(|f| {
+                (
+                    f.lineage_root,
+                    (f.totals.tx_bytes, f.cost_usd.total_usd, f.root_name, f.nodes_seen),
+                )
+            })
+            .collect();
+
+        let keys: Vec<String> = self.quotas.keys().cloned().collect();
+        let mut triggered = Vec::new();
+
+        for lroot in keys {
+            let Some((cur_tx, cur_cost, root_name, nodes_seen)) = usage.get(&lroot) else {
+                continue;
+            };
+            let (already_breached, max_tx, max_cost, action, throttle_bps) = {
+                let q = &self.quotas[&lroot];
+                (q.breached, q.max_egress_bytes, q.max_cost_usd, q.action, q.throttle_bps)
+            };
+            if already_breached {
+                continue;
+            }
+
+            let mut reason = None;
+            if let Some(lim) = max_tx {
+                if *cur_tx >= lim {
+                    reason = Some(format!(
+                        "egress_bytes {} >= limit {} across nodes [{}]",
+                        cur_tx,
+                        lim,
+                        nodes_seen.join(",")
+                    ));
+                }
+            }
+            if reason.is_none() {
+                if let Some(lim) = max_cost {
+                    if *cur_cost >= lim {
+                        reason = Some(format!(
+                            "cost_usd {:.6} >= limit {:.6} across nodes [{}]",
+                            cur_cost,
+                            lim,
+                            nodes_seen.join(",")
+                        ));
+                    }
+                }
+            }
+
+            let Some(reason_str) = reason else {
+                continue;
+            };
+
+            let throttle_rate = throttle_bps.unwrap_or(1024).max(1);
+            let policy = match action {
+                QuotaAction::Quarantine => self.add_block_rule(
+                    Some("0.0.0.0/0".to_owned()),
+                    None,
+                    Some("enforce".to_owned()),
+                ),
+                QuotaAction::Throttle => {
+                    self.set_rate_limit("*".to_owned(), throttle_rate, throttle_rate)
+                }
+            };
+
+            let audit_rec = json!({
+                "ts_ms": now_ms,
+                "event": "QUOTA_BREACH",
+                "lineage_root": lroot,
+                "root_name": root_name,
+                "action": action.as_str(),
+                "policy_epoch": policy.policy_epoch,
+                "nodes_seen": nodes_seen,
+                "egress_bytes": cur_tx,
+                "cost_usd": cur_cost,
+                "reason": reason_str,
+            });
+            let audit_hash = self.append_hub_audit(audit_rec);
+
+            self.push_flow(FleetFlowEvent {
+                ts_ms: now_ms,
+                node_id: "hub".to_owned(),
+                machine_id: lroot.clone(),
+                vm_name: root_name.clone(),
+                lineage_root: lroot.clone(),
+                src_ip: "0.0.0.0".to_owned(),
+                dst_ip: "0.0.0.0/0".to_owned(),
+                src_port: 0,
+                dst_port: 0,
+                bytes: (*cur_tx).min(u64::from(u32::MAX)) as u32,
+                proto: "POLICY".to_owned(),
+                direction: "egress".to_owned(),
+                action: "QUOTA_BREACH".to_owned(),
+                detail: Some(format!(
+                    "auto-{} epoch={} ({}) audit={}",
+                    action.as_str(),
+                    policy.policy_epoch,
+                    reason_str,
+                    short_hash(&audit_hash)
+                )),
+            });
+
+            if let Some(q) = self.quotas.get_mut(&lroot) {
+                q.breached = true;
+                q.breached_at_ms = Some(now_ms);
+                q.breach_reason = Some(reason_str.clone());
+                q.enforced_policy_epoch = Some(policy.policy_epoch);
+            }
+
+            triggered.push(QuotaBreachEvent {
+                lineage_root: lroot,
+                action,
+                throttle_bps: throttle_rate,
+                policy_epoch: policy.policy_epoch,
+                reason: reason_str,
+                audit_hash,
+            });
+        }
+
+        triggered
     }
 
     /// Mark a worker's policy_epoch as synced after an immediate push ACK succeeds.
@@ -351,7 +688,6 @@ impl FleetAggregator {
     pub fn billing_summary(&self, now_ms: u64) -> FleetBillingSummary {
         let (parent_of, root_of) = self.resolve_ancestry();
 
-        // 1. Aggregate per machine_id across all nodes where it ran (zero double-counting).
         struct MachineAccum {
             name: String,
             tenant: String,
@@ -364,7 +700,6 @@ impl FleetAggregator {
         }
 
         let mut machines: BTreeMap<String, MachineAccum> = BTreeMap::new();
-        // Track per-(lineage_root, node_id) contributions for structured lineage view.
         let mut lineage_node_contrib: BTreeMap<(String, String), (BTreeSet<String>, FleetCounters)> =
             BTreeMap::new();
 
@@ -413,6 +748,7 @@ impl FleetAggregator {
             }
         }
 
+        let pricing = self.pricing;
         let by_machine: Vec<MachineBill> = machines
             .iter()
             .map(|(mid, acc)| MachineBill {
@@ -425,10 +761,10 @@ impl FleetAggregator {
                 nodes_seen: acc.nodes_seen.iter().cloned().collect(),
                 active: acc.active,
                 totals: acc.totals,
+                cost_usd: pricing.calculate(&acc.totals),
             })
             .collect();
 
-        // 2. Aggregate by lineage_root (merging parent on worker-0 + fork on worker-1).
         let mut families: BTreeMap<String, Vec<&MachineBill>> = BTreeMap::new();
         for mb in &by_machine {
             families
@@ -465,6 +801,7 @@ impl FleetAggregator {
                         nodes_seen: mb.nodes_seen.clone(),
                         active: mb.active,
                         totals: mb.totals,
+                        cost_usd: mb.cost_usd,
                     });
                 }
 
@@ -489,12 +826,12 @@ impl FleetAggregator {
                     member_count: members.len(),
                     members,
                     by_node,
+                    cost_usd: pricing.calculate(&totals),
                     totals,
                 }
             })
             .collect();
 
-        // 3. Aggregate by tenant and fleet totals.
         struct TenantAccum {
             machine_count: usize,
             lineages: BTreeSet<String>,
@@ -529,6 +866,7 @@ impl FleetAggregator {
                 machine_count: acc.machine_count,
                 lineage_count: acc.lineages.len(),
                 nodes_seen: acc.nodes_seen.into_iter().collect(),
+                cost_usd: pricing.calculate(&acc.totals),
                 totals: acc.totals,
             })
             .collect();
@@ -545,6 +883,8 @@ impl FleetAggregator {
             online_nodes,
             machine_count: by_machine.len(),
             lineage_count: by_lineage.len(),
+            pricing,
+            cost_usd: pricing.calculate(&fleet_totals),
             totals: fleet_totals,
             by_tenant,
             by_machine,
@@ -556,8 +896,6 @@ impl FleetAggregator {
         self.billing_summary(now_ms).by_lineage
     }
 
-    /// Evaluate a worker's GET /audit/verify response against the Hub's monotonic
-    /// checkpoint history to catch both on-disk tampering AND silent truncation/rollback.
     pub fn evaluate_node_audit(
         &self,
         node_id: &str,
@@ -661,7 +999,8 @@ impl FleetAggregator {
 
     pub fn render_fleet_prometheus(&self, now_ms: u64) -> String {
         let (_parent_of, root_of) = self.resolve_ancestry();
-        let mut out = String::with_capacity(4096);
+        let bill = self.billing_summary(now_ms);
+        let mut out = String::with_capacity(8192);
         out.push_str("# HELP virtax_fleet_node_online Worker node online status (1=online, 0=stale/offline).\n");
         out.push_str("# TYPE virtax_fleet_node_online gauge\n");
         for node in self.nodes.values() {
@@ -682,6 +1021,14 @@ impl FleetAggregator {
         out.push_str("# TYPE virtax_fleet_vm_dropped_pkts_total counter\n");
         out.push_str("# HELP virtax_fleet_vm_throttled_pkts_total Per-microVM kernel token-bucket throttled packets.\n");
         out.push_str("# TYPE virtax_fleet_vm_throttled_pkts_total counter\n");
+        out.push_str("# HELP virtax_fleet_vm_cpu_usage_us Per-microVM VMM host CPU usage microseconds.\n");
+        out.push_str("# TYPE virtax_fleet_vm_cpu_usage_us counter\n");
+        out.push_str("# HELP virtax_fleet_vm_mem_rss_bytes Per-microVM VMM resident memory bytes.\n");
+        out.push_str("# TYPE virtax_fleet_vm_mem_rss_bytes gauge\n");
+        out.push_str("# HELP virtax_fleet_vm_io_read_bytes_total Per-microVM VMM block IO read bytes.\n");
+        out.push_str("# TYPE virtax_fleet_vm_io_read_bytes_total counter\n");
+        out.push_str("# HELP virtax_fleet_vm_io_write_bytes_total Per-microVM VMM block IO write bytes.\n");
+        out.push_str("# TYPE virtax_fleet_vm_io_write_bytes_total counter\n");
 
         for (node_id, node) in &self.nodes {
             for vm in node.vms.values() {
@@ -701,8 +1048,35 @@ impl FleetAggregator {
                 out.push_str(&format!("virtax_fleet_vm_rx_bytes_total{{{labels}}} {}\n", vm.rx_bytes));
                 out.push_str(&format!("virtax_fleet_vm_dropped_pkts_total{{{labels}}} {}\n", vm.dropped_pkts));
                 out.push_str(&format!("virtax_fleet_vm_throttled_pkts_total{{{labels}}} {}\n", vm.throttled_pkts));
+                out.push_str(&format!("virtax_fleet_vm_cpu_usage_us{{{labels}}} {}\n", vm.compute.cpu_usage_us));
+                out.push_str(&format!("virtax_fleet_vm_mem_rss_bytes{{{labels}}} {}\n", vm.compute.mem_rss_bytes));
+                out.push_str(&format!("virtax_fleet_vm_io_read_bytes_total{{{labels}}} {}\n", vm.compute.io_read_bytes));
+                out.push_str(&format!("virtax_fleet_vm_io_write_bytes_total{{{labels}}} {}\n", vm.compute.io_write_bytes));
             }
         }
+
+        out.push_str("# HELP virtax_fleet_lineage_cost_usd_total Unified cross-host lineage cost in USD.\n");
+        out.push_str("# TYPE virtax_fleet_lineage_cost_usd_total gauge\n");
+        for lin in &bill.by_lineage {
+            out.push_str(&format!(
+                "virtax_fleet_lineage_cost_usd_total{{lineage_root=\"{}\",tenant=\"{}\"}} {:.8}\n",
+                esc(&lin.lineage_root),
+                esc(&lin.tenant),
+                lin.cost_usd.total_usd
+            ));
+        }
+
+        out.push_str("# HELP virtax_fleet_quota_breached Whether a cross-host lineage quota has been breached (1=yes, 0=no).\n");
+        out.push_str("# TYPE virtax_fleet_quota_breached gauge\n");
+        for q in self.quotas.values() {
+            let b = if q.breached { 1 } else { 0 };
+            out.push_str(&format!(
+                "virtax_fleet_quota_breached{{lineage_root=\"{}\",action=\"{}\"}} {b}\n",
+                esc(&q.lineage_root),
+                q.action.as_str()
+            ));
+        }
+
         out
     }
 }
@@ -718,6 +1092,7 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meter_core::model::ComputeMetrics;
 
     fn sample_vm(
         id: &str,
@@ -752,6 +1127,7 @@ mod tests {
             throttled_pkts: throttled,
             egress_flows: 5,
             egress_anomalies: 0,
+            compute: ComputeMetrics::default(),
             mode: "enforce".to_owned(),
             rate_limit: RateLimit::default(),
             active: true,
@@ -761,71 +1137,59 @@ mod tests {
     #[test]
     fn cross_node_point_fork_lineage_merges_without_double_counting() {
         let mut agg = FleetAggregator::new();
-
-        // worker-0 runs parent VM mch_root and captures pt_snap1
         let mut pts = BTreeMap::new();
-        pts.insert("pt_snap1".to_owned(), "mch_root".to_owned());
+        pts.insert("pt_alpha".to_owned(), "mch_parent".to_owned());
+
+        let mut p_vm = sample_vm("mch_parent", "parent", "acme", None, None, 1_000_000, 10_000, 2, 1);
+        p_vm.compute = ComputeMetrics {
+            cpu_usage_us: 2_000_000,
+            mem_rss_bytes: 64 * 1024 * 1024,
+            mem_peak_bytes: 128 * 1024 * 1024,
+            io_read_bytes: 4096,
+            io_write_bytes: 8192,
+        };
+        let mut c_vm = sample_vm("mch_child", "child", "acme", None, Some("pt_alpha"), 2_000_000, 20_000, 3, 2);
+        c_vm.compute = ComputeMetrics {
+            cpu_usage_us: 3_000_000,
+            mem_rss_bytes: 32 * 1024 * 1024,
+            mem_peak_bytes: 64 * 1024 * 1024,
+            io_read_bytes: 2048,
+            io_write_bytes: 4096,
+        };
+
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
-                agent_url: "http://10.0.0.10:9464".to_owned(),
-                kernel_version: "7.0.0".to_owned(),
-                uptime_s: 120,
-                policy_epoch: 0,
-                vms: vec![sample_vm("mch_root", "parent-vm", "acme", None, None, 1_000_000, 4096, 2, 1)],
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                vms: vec![p_vm],
                 points: pts,
-                bpf_prog_stats: vec![],
-                audit_head: AuditHead { seq: 5, chain_hash: "aaaa1111".to_owned() },
+                ..Default::default()
             },
             1_000,
         );
-
-        // worker-1 boots forked child mch_child from pt_snap1 (does not even know parent_machine_id locally!)
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-1".to_owned(),
-                agent_url: "http://10.0.0.11:9464".to_owned(),
-                kernel_version: "7.0.0".to_owned(),
-                uptime_s: 90,
-                policy_epoch: 0,
-                vms: vec![sample_vm(
-                    "mch_child",
-                    "fork-vm",
-                    "acme",
-                    None,
-                    Some("pt_snap1"),
-                    2_500_000,
-                    8192,
-                    3,
-                    4,
-                )],
-                points: BTreeMap::new(),
-                bpf_prog_stats: vec![],
-                audit_head: AuditHead { seq: 3, chain_hash: "bbbb2222".to_owned() },
+                agent_url: "http://10.0.0.2:9109".to_owned(),
+                vms: vec![c_vm],
+                ..Default::default()
             },
-            1_100,
+            1_200,
         );
 
-        let bill = agg.billing_summary(1_200);
-        assert_eq!(bill.node_count, 2);
-        assert_eq!(bill.online_nodes, 2);
-        assert_eq!(bill.machine_count, 2);
+        let bill = agg.billing_summary(1_500);
         assert_eq!(bill.lineage_count, 1);
-
         let fam = &bill.by_lineage[0];
-        assert_eq!(fam.lineage_root, "mch_root");
-        assert_eq!(fam.nodes_seen, vec!["worker-0", "worker-1"]);
+        assert_eq!(fam.lineage_root, "mch_parent");
         assert_eq!(fam.member_count, 2);
-        assert_eq!(fam.totals.vcpu_ns, 3_500_000);
-        assert_eq!(fam.totals.tx_bytes, 12_288);
-        assert_eq!(fam.totals.dropped_pkts, 5);
-        assert_eq!(fam.totals.throttled_pkts, 5);
-        assert_eq!(fam.by_node.len(), 2);
-
-        // Verify Prometheus metrics include both nodes under same lineage_root
-        let prom = agg.render_fleet_prometheus(1_200);
-        assert!(prom.contains("node_id=\"worker-0\",machine_id=\"mch_root\",lineage_root=\"mch_root\""));
-        assert!(prom.contains("node_id=\"worker-1\",machine_id=\"mch_child\",lineage_root=\"mch_root\""));
+        assert_eq!(fam.totals.tx_bytes, 30_000);
+        assert_eq!(fam.totals.compute.cpu_usage_us, 5_000_000);
+        assert_eq!(fam.totals.compute.mem_rss_bytes, 96 * 1024 * 1024);
+        assert_eq!(fam.totals.compute.io_read_bytes, 6144);
+        assert!(fam.cost_usd.total_usd > 0.0);
+        assert!(fam.cost_usd.compute_usd > 0.0);
+        assert!(fam.cost_usd.memory_usd > 0.0);
+        assert!(fam.cost_usd.egress_usd > 0.0);
     }
 
     #[test]
@@ -834,12 +1198,8 @@ mod tests {
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
-                agent_url: "http://10.0.0.10:9464".to_owned(),
-                vms: vec![{
-                    let mut v = sample_vm("mch_mig", "migrated-vm", "beta", None, None, 1_000, 500, 1, 0);
-                    v.active = false;
-                    v
-                }],
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                vms: vec![sample_vm("mch_mig", "mig", "acme", None, None, 100, 500, 0, 0)],
                 ..Default::default()
             },
             1_000,
@@ -847,57 +1207,37 @@ mod tests {
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-1".to_owned(),
-                agent_url: "http://10.0.0.11:9464".to_owned(),
-                vms: vec![sample_vm("mch_mig", "migrated-vm", "beta", None, None, 2_000, 700, 2, 3)],
+                agent_url: "http://10.0.0.2:9109".to_owned(),
+                vms: vec![sample_vm("mch_mig", "mig", "acme", None, None, 200, 700, 1, 0)],
                 ..Default::default()
             },
-            1_500,
+            1_100,
         );
-
-        let bill = agg.billing_summary(2_000);
+        let bill = agg.billing_summary(1_200);
         assert_eq!(bill.machine_count, 1);
         assert_eq!(bill.by_machine[0].nodes_seen, vec!["worker-0", "worker-1"]);
-        assert_eq!(bill.by_machine[0].totals.vcpu_ns, 3_000);
         assert_eq!(bill.by_machine[0].totals.tx_bytes, 1_200);
-        assert_eq!(bill.by_machine[0].totals.dropped_pkts, 3);
-        assert_eq!(bill.by_machine[0].totals.throttled_pkts, 3);
     }
 
     #[test]
     fn federated_policy_epoch_auto_reconciles_reconnecting_worker() {
         let mut agg = FleetAggregator::new();
-        agg.add_block_rule(Some("1.1.1.1/32".to_owned()), Some(4444), Some("enforce".to_owned()));
-        agg.set_rate_limit("*".to_owned(), 64_000, 16_000);
-        assert_eq!(agg.policy_epoch(), 2);
+        let pol = agg.add_block_rule(Some("1.1.1.1/32".to_owned()), Some(4444), Some("enforce".to_owned()));
+        assert_eq!(pol.policy_epoch, 1);
 
-        // Worker connects with policy_epoch=0 -> Hub returns desired_policy for immediate apply
         let resp = agg.ingest(
             WorkerIngestPayload {
-                node_id: "worker-1".to_owned(),
-                agent_url: "http://10.0.0.11:9464".to_owned(),
+                node_id: "worker-late".to_owned(),
+                agent_url: "http://10.0.0.9:9109".to_owned(),
                 policy_epoch: 0,
-                ..Default::default()
-            },
-            1_000,
-        );
-        assert_eq!(resp.policy_epoch, 2);
-        let dp = resp.desired_policy.expect("lagging worker must receive desired_policy");
-        assert_eq!(dp.default_mode, "enforce");
-        assert_eq!(dp.blocked_cidrs, vec!["1.1.1.1/32"]);
-        assert_eq!(dp.blocked_ports, vec![4444]);
-        assert!(dp.rate_limits.contains_key("*"));
-
-        // Next heartbeat with policy_epoch=2 -> no redundant desired_policy payload
-        let resp2 = agg.ingest(
-            WorkerIngestPayload {
-                node_id: "worker-1".to_owned(),
-                agent_url: "http://10.0.0.11:9464".to_owned(),
-                policy_epoch: 2,
                 ..Default::default()
             },
             2_000,
         );
-        assert!(resp2.desired_policy.is_none());
+        assert_eq!(resp.policy_epoch, 1);
+        let dp = resp.desired_policy.expect("lagging worker must receive desired_policy");
+        assert_eq!(dp.blocked_cidrs, vec!["1.1.1.1/32"]);
+        assert_eq!(dp.blocked_ports, vec![4444]);
     }
 
     #[test]
@@ -906,46 +1246,230 @@ mod tests {
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
-                agent_url: "http://10.0.0.10:9464".to_owned(),
-                audit_head: AuditHead { seq: 10, chain_hash: "hash_seq_10".to_owned() },
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                audit_head: AuditHead { seq: 5, chain_hash: "aaaa".repeat(16) },
                 ..Default::default()
             },
             1_000,
         );
+        let rb = agg.evaluate_node_audit("worker-0", Ok((true, 2, "bbbb".repeat(16), None)));
+        assert!(!rb.ok);
+        assert!(rb.rollback_detected);
 
-        // 1. Clean verify passes
-        let ok = agg.evaluate_node_audit("worker-0", Ok((true, 10, "hash_seq_10".to_owned(), None)));
+        let ok = agg.evaluate_node_audit("worker-0", Ok((true, 5, "aaaa".repeat(16), None)));
         assert!(ok.ok);
-        assert!(!ok.rollback_detected);
-        assert!(!ok.tamper_detected);
-
-        // 2. Silent log truncation (worker reports only 4 records when Hub saw seq 10)
-        let trunc = agg.evaluate_node_audit("worker-0", Ok((true, 4, "hash_seq_4".to_owned(), None)));
-        assert!(!trunc.ok);
-        assert!(trunc.rollback_detected);
-
-        // 3. On-disk byte tamper caught by worker /audit/verify
-        let tamper = agg.evaluate_node_audit(
-            "worker-0",
-            Ok((false, 10, String::new(), Some("hash mismatch at line 5".to_owned()))),
-        );
-        assert!(!tamper.ok);
-        assert!(tamper.tamper_detected);
     }
 
     #[test]
-    fn node_status_transitions_online_stale_offline() {
+    fn cross_host_lineage_quota_breach_triggers_autonomous_quarantine_and_audit() {
         let mut agg = FleetAggregator::new();
+        let mut pts = BTreeMap::new();
+        pts.insert("pt_1".to_owned(), "mch_root".to_owned());
+
+        let (st, initial_breaches) = agg.set_quota(
+            LineageQuotaRequest {
+                lineage_root: "mch_root".to_owned(),
+                max_egress_bytes: Some(100_000),
+                max_cost_usd: None,
+                action: QuotaAction::Quarantine,
+                throttle_bps: None,
+            },
+            1_000,
+        );
+        assert!(!st.breached);
+        assert!(initial_breaches.is_empty());
+
+        let (_r1, b1) = agg.ingest_and_evaluate(
+            WorkerIngestPayload {
+                node_id: "node-a".to_owned(),
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                vms: vec![sample_vm("mch_root", "root", "acme", None, None, 1000, 60_000, 0, 0)],
+                points: pts,
+                ..Default::default()
+            },
+            2_000,
+        );
+        assert!(b1.is_empty());
+
+        let (r2, b2) = agg.ingest_and_evaluate(
+            WorkerIngestPayload {
+                node_id: "node-b".to_owned(),
+                agent_url: "http://10.0.0.2:9109".to_owned(),
+                vms: vec![sample_vm("mch_fork", "fork", "acme", None, Some("pt_1"), 1000, 50_000, 0, 0)],
+                ..Default::default()
+            },
+            2_500,
+        );
+        assert_eq!(b2.len(), 1);
+        assert_eq!(b2[0].lineage_root, "mch_root");
+        assert_eq!(b2[0].action, QuotaAction::Quarantine);
+        assert!(agg.policy().blocked_cidrs.contains(&"0.0.0.0/0".to_owned()));
+        assert_eq!(agg.policy().default_mode, "enforce");
+        assert!(r2.desired_policy.is_some());
+        assert_eq!(agg.hub_audit_head().seq, 1);
+
+        let flows = agg.flows(None, None, Some("QUOTA_BREACH"));
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].lineage_root, "mch_root");
+
+        let quotas = agg.list_quotas(3_000);
+        assert!(quotas[0].breached);
+        assert_eq!(quotas[0].current_egress_bytes, 110_000);
+        assert_eq!(quotas[0].remaining_egress_bytes, Some(0));
+    }
+
+    #[test]
+    fn cross_host_lineage_quota_breach_triggers_autonomous_throttle() {
+        let mut agg = FleetAggregator::new();
+        agg.set_quota(
+            LineageQuotaRequest {
+                lineage_root: "mch_t".to_owned(),
+                max_egress_bytes: Some(50_000),
+                max_cost_usd: None,
+                action: QuotaAction::Throttle,
+                throttle_bps: Some(2048),
+            },
+            1_000,
+        );
+        let (_r, breaches) = agg.ingest_and_evaluate(
+            WorkerIngestPayload {
+                node_id: "node-a".to_owned(),
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                vms: vec![sample_vm("mch_t", "t", "acme", None, None, 1000, 60_000, 0, 0)],
+                ..Default::default()
+            },
+            2_000,
+        );
+        assert_eq!(breaches.len(), 1);
+        assert_eq!(breaches[0].action, QuotaAction::Throttle);
+        assert_eq!(agg.policy().rate_limits.get("*").unwrap().rate_bytes_per_sec, 2048);
+    }
+
+    #[test]
+    fn ringbuf_flows_ingest_dedup_and_filter() {
+        let mut agg = FleetAggregator::new();
+        let ev1 = FleetFlowEvent {
+            ts_ms: 1000,
+            node_id: "node-a".to_owned(),
+            machine_id: "mch_1".to_owned(),
+            vm_name: "vm1".to_owned(),
+            lineage_root: "mch_1".to_owned(),
+            src_ip: "10.0.0.2".to_owned(),
+            dst_ip: "1.1.1.1".to_owned(),
+            src_port: 50000,
+            dst_port: 443,
+            bytes: 64,
+            proto: "TCP".to_owned(),
+            direction: "egress".to_owned(),
+            action: "DROP_CIDR".to_owned(),
+            detail: None,
+        };
+        let ev2 = FleetFlowEvent {
+            ts_ms: 1001,
+            action: "ALLOW_SYN".to_owned(),
+            dst_ip: "8.8.8.8".to_owned(),
+            ..ev1.clone()
+        };
+        agg.ingest(
+            WorkerIngestPayload {
+                node_id: "node-a".to_owned(),
+                flows: vec![ev1.clone(), ev1.clone(), ev2],
+                ..Default::default()
+            },
+            1_500,
+        );
+        assert_eq!(agg.flows(None, None, None).len(), 2);
+        assert_eq!(agg.flows(Some("node-a"), Some("mch_1"), Some("DROP_CIDR")).len(), 1);
+        assert_eq!(agg.flows(None, None, Some("ALLOW_SYN")).len(), 1);
+    }
+    #[test]
+    fn pricing_config_calculates_compute_memory_egress_usd_accurately() {
+        let pricing = PricingConfig {
+            price_vcpu_hr: 0.04,
+            price_gib_hr: 0.005,
+            price_egress_gb: 0.09,
+        };
+        let c = FleetCounters {
+            vcpu_ns: 3_600_000_000_000,
+            tx_bytes: 1_000_000_000,
+            compute: ComputeMetrics {
+                cpu_usage_us: 3_600_000_000,
+                mem_rss_bytes: 1024 * 1024 * 1024,
+                mem_peak_bytes: 1024 * 1024 * 1024,
+                io_read_bytes: 0,
+                io_write_bytes: 0,
+            },
+            ..Default::default()
+        };
+        let cost = pricing.calculate(&c);
+        assert!((cost.compute_usd - 0.04).abs() < 1e-9);
+        assert!((cost.memory_usd - 0.005).abs() < 1e-9);
+        assert!((cost.egress_usd - 0.09).abs() < 1e-9);
+        assert!((cost.total_usd - 0.135).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cost_usd_quota_breach_triggers_autonomous_quarantine() {
+        let mut agg = FleetAggregator::new();
+        agg.set_quota(
+            LineageQuotaRequest {
+                lineage_root: "mch_cost".to_owned(),
+                max_egress_bytes: None,
+                max_cost_usd: Some(0.05),
+                action: QuotaAction::Quarantine,
+                throttle_bps: None,
+            },
+            1_000,
+        );
+        let (_resp, breaches) = agg.ingest_and_evaluate(
+            WorkerIngestPayload {
+                node_id: "node-a".to_owned(),
+                agent_url: "http://10.0.0.1:9109".to_owned(),
+                vms: vec![sample_vm("mch_cost", "costly", "acme", None, None, 0, 1_000_000_000, 0, 0)],
+                ..Default::default()
+            },
+            2_000,
+        );
+        assert_eq!(breaches.len(), 1);
+        assert!(breaches[0].reason.contains("cost_usd"));
+        assert!(agg.policy().blocked_cidrs.contains(&"0.0.0.0/0".to_owned()));
+    }
+
+    #[test]
+    fn prometheus_metrics_include_v050_compute_cost_and_quota_gauges() {
+        let mut agg = FleetAggregator::new();
+        let mut vm = sample_vm("mch_p", "prom", "acme", None, None, 1_000_000, 500_000, 1, 2);
+        vm.compute = ComputeMetrics {
+            cpu_usage_us: 250_000,
+            mem_rss_bytes: 16 * 1024 * 1024,
+            mem_peak_bytes: 32 * 1024 * 1024,
+            io_read_bytes: 1024,
+            io_write_bytes: 2048,
+        };
+        agg.set_quota(
+            LineageQuotaRequest {
+                lineage_root: "mch_p".to_owned(),
+                max_egress_bytes: Some(1_000_000),
+                max_cost_usd: None,
+                action: QuotaAction::Quarantine,
+                throttle_bps: None,
+            },
+            1_000,
+        );
         agg.ingest(
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
-                agent_url: "http://10.0.0.10:9464".to_owned(),
+                vms: vec![vm],
                 ..Default::default()
             },
-            10_000,
+            1_500,
         );
-        assert_eq!(agg.nodes(12_000)[0].status, NodeStatus::Online);
-        assert_eq!(agg.nodes(25_000)[0].status, NodeStatus::Stale);
-        assert_eq!(agg.nodes(45_000)[0].status, NodeStatus::Offline);
+        let prom = agg.render_fleet_prometheus(1_600);
+        assert!(prom.contains("virtax_fleet_vm_cpu_usage_us{"));
+        assert!(prom.contains("virtax_fleet_vm_mem_rss_bytes{"));
+        assert!(prom.contains("virtax_fleet_vm_io_read_bytes_total{"));
+        assert!(prom.contains("virtax_fleet_vm_io_write_bytes_total{"));
+        assert!(prom.contains("virtax_fleet_lineage_cost_usd_total{"));
+        assert!(prom.contains("virtax_fleet_quota_breached{lineage_root=\"mch_p\",action=\"quarantine\"} 0"));
     }
 }

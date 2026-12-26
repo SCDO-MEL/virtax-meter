@@ -1,9 +1,67 @@
-# virtax-meter (v0.4.0)
+# virtax-meter (v0.5.0)
 
-**Per-microVM eBPF Metering, In-Kernel `TCX_DROP` Egress Enforcement, Token-Bucket Rate Limiting, KVM VM-Exit Profiling, SHA-256 Hash-Chained Audit, Lineage-Accurate Billing & Interactive Web Console for [Virtax](https://virtax.dev).**
+[![CI](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml/badge.svg)](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml)
+
+**Per-microVM eBPF Metering, Kernel RingBuffer Flow Telemetry, Unified CPU/Memory/IO/Network Cross-Host Lineage Cost Billing, Autonomous Anti-Evasion Quotas, In-Kernel `TCX_DROP` Enforcement, SHA-256 Hash-Chained Audit & Fleet Web Console for [Virtax](https://virtax.dev).**
 
 > Built from scratch for the **Virtax Holiday Hackathon** (Dec 2026) — solo entry by Ying Zhang (`SCDO-MEL`).
-> Verified live on **Ubuntu 26.04.1 LTS**, **Linux Kernel `7.0.0-56-generic`**, **KVM**, and **Virtax `0.1.21`**.
+> Verified live on **Ubuntu 26.04.1 LTS**, **Linux Kernel `7.0.0-56-generic`**, **KVM**, and **Virtax `0.1.21`**, plus 2-host Frankfurt cloud cluster benchmarks (v0.4.0).
+
+---
+
+## What's New in v0.5.0 — RingBuffer Security Stream, Unified Resource Cost & Autonomous Anti-Evasion Quotas
+
+`virtax-meter v0.5.0` closes the loop from **kernel-level packet & VMM telemetry** to **autonomous cross-host financial & security enforcement**:
+
+```mermaid
+flowchart LR
+    subgraph W0["Virtax Worker Host A"]
+        VM0["Parent microVM (mch_root)"] --> BPF0["eBPF TCX_DROP + flow_events RINGBUF\n+ /proc & cgroupv2 CPU/RSS/IO"]
+        BPF0 --> A0["virtax-meter run\n--auth-token <secret>"]
+    end
+    subgraph W1["Virtax Worker Host B"]
+        VM1["Point-Forked Child (mch_fork)"] --> BPF1["eBPF TCX_DROP + flow_events RINGBUF\n+ /proc & cgroupv2 CPU/RSS/IO"]
+        BPF1 --> A1["virtax-meter run\n--auth-token <secret>"]
+    end
+    subgraph HUB["virtax-meter hub (:9110)"]
+        AGG["FleetAggregator\nUnified Cost (CPU+Mem+Egress USD)\nCross-Host Lineage Quota Engine\nSHA-256 Hub Audit Chain"]
+        UI["Fleet Web Console (GET / + SSE)\nSecurity & Flow Feed | Quota Bars\nPrometheus (GET /fleet/metrics)"]
+    end
+    A0 -->|"POST /fleet/ingest (Bearer Auth)\nVMs + Compute + RingBuffer Flows"| AGG
+    A1 -->|"POST /fleet/ingest (Bearer Auth)\nVMs + Compute + RingBuffer Flows"| AGG
+    AGG -->|"QUOTA BREACH -> Auto-Quarantine (0.0.0.0/0)\nor Auto-Throttle Broadcast"| A0
+    AGG -->|"QUOTA BREACH -> Auto-Quarantine (0.0.0.0/0)\nor Auto-Throttle Broadcast"| A1
+```
+
+### v0.5.0 Capabilities
+1. **eBPF Kernel RingBuffer (`BPF_MAP_TYPE_RINGBUF`) Real-Time Flow & Drop Telemetry**:
+   - Compact 32-byte `struct flow_event` RingBuffer (`flow_events`, 256 KiB) in `ebpf/virtax_meter.bpf.c` emitting `DROP_CIDR`, `DROP_PORT`, `DROP_RATE` (cooldown-gated so RingBuffer never starves), and `ALLOW_SYN` directly from `virtax_meter_tx`.
+   - Consumed via `libbpf`'s `ring_buffer__add` in `ebpf/loader.c`, exposed on Agent (`GET /flows`, SSE `/events`), Hub (`GET /fleet/flows?node_id=&vm_id=&action=`, SSE `/fleet/events`), CLI (`virtax-meter fleet-flows`), and the live **Kernel eBPF Security & Flow Feed** panel in `fleet.html`.
+2. **Unified Per-microVM Resource Metering (CPU + Memory + Block IO + Network) & Lineage USD Cost**:
+   - Linux `/proc/<pid>/{stat,status,io}` + cgroupv2 sampler in `meter-core::proc_metrics` measures real VMM `cpu_usage_us`, `mem_rss_bytes`, `mem_peak_bytes`, `io_read_bytes`, `io_write_bytes`.
+   - Configurable USD unit pricing on Hub (`--price-vcpu-hr 0.04`, `--price-gib-hr 0.005`, `--price-egress-gb 0.09`) computes unified `cost_usd` (`compute_usd` + `memory_usd` + `egress_usd`) per VM and per cross-host `lineage_root`, exported in `GET /fleet/bill`, `GET /fleet/metrics`, `virtax-meter fleet-bill`, and `fleet.html`.
+3. **Cross-Host Autonomous Lineage Quota & Auto-Quarantine (`Anti-Evasion`)**:
+   - `POST /fleet/quota`, `GET /fleet/quota`, `DELETE /fleet/quota/<lineage_root>`, and `virtax-meter fleet-quota set|list|delete`.
+   - Evaluates merged cross-host usage (parent on Node A + Virtax Point-forked descendants on Node B/C/...) on every ingest. The instant a lineage breaches its egress or USD budget, the Hub autonomously broadcasts kernel eBPF `0.0.0.0/0` quarantine or fleet token-bucket throttle to all nodes and seals an immutable `QUOTA_BREACH` record into its SHA-256 audit chain.
+4. **Production Security & CI**:
+   - Optional constant-time Bearer token auth (`--auth-token <secret>` or `VIRTAX_METER_AUTH_TOKEN`) protecting `/fleet/ingest`, `/fleet/policy/*`, `/fleet/quota*`, and worker `/policy/*` (`401 Unauthorized` on missing/invalid token).
+   - GitHub Actions CI (`.github/workflows/ci.yml`) validating `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace`, and Clang eBPF compilation.
+
+### v0.5.0 Quick CLI Examples
+
+```bash
+# Start Hub with Bearer auth and custom USD pricing
+virtax-meter hub --listen 0.0.0.0:9110 --auth-token "$TOKEN" \
+  --price-vcpu-hr 0.04 --price-gib-hr 0.005 --price-egress-gb 0.09
+
+# Set a 100 KB cross-host lineage egress quota with autonomous quarantine
+virtax-meter fleet-quota set --hub http://127.0.0.1:9110 --auth-token "$TOKEN" \
+  --lineage mch_root --max-egress 100000 --action quarantine
+
+# Inspect live kernel RingBuffer flows & unified cross-host lineage USD bill
+virtax-meter fleet-flows --hub http://127.0.0.1:9110 --action DROP_CIDR
+virtax-meter fleet-bill  --hub http://127.0.0.1:9110
+```
 
 ---
 

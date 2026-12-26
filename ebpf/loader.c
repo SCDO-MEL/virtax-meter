@@ -73,7 +73,22 @@ struct egress_event {
     uint8_t  payload_sample[PAYLOAD_SAMPLE_LEN];
 };
 
+struct flow_event {
+    uint64_t ts_ns;
+    uint32_t ifindex;
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t bytes;
+    uint8_t  proto;
+    uint8_t  direction;
+    uint8_t  action;
+    uint8_t  pad;
+};
+
 typedef void (*egress_cb_t)(const struct egress_event *ev, void *user_data);
+typedef void (*flow_cb_t)(const struct flow_event *ev, void *user_data);
 
 struct tap_link_entry {
     uint32_t ifindex;
@@ -91,6 +106,7 @@ struct meter_bpf_ctx {
     int map_kvm_fd;
     int map_kvm_reasons_fd;
     int map_rb_fd;
+    int map_flow_rb_fd;
     int map_policy_mode_fd;
     int map_policy_cidrs_fd;
     int map_policy_ports_fd;
@@ -99,6 +115,8 @@ struct meter_bpf_ctx {
     struct ring_buffer *rb;
     egress_cb_t cb;
     void *user_data;
+    flow_cb_t flow_cb;
+    void *flow_user_data;
     struct tap_link_entry taps[MAX_TAPS];
     int tap_count;
 };
@@ -107,6 +125,14 @@ static int rb_trampoline(void *ctx, void *data, size_t size) {
     struct meter_bpf_ctx *m = (struct meter_bpf_ctx *)ctx;
     if (m->cb && size >= sizeof(struct egress_event)) {
         m->cb((const struct egress_event *)data, m->user_data);
+    }
+    return 0;
+}
+
+static int flow_rb_trampoline(void *ctx, void *data, size_t size) {
+    struct meter_bpf_ctx *m = (struct meter_bpf_ctx *)ctx;
+    if (m->flow_cb && size >= sizeof(struct flow_event)) {
+        m->flow_cb((const struct flow_event *)data, m->flow_user_data);
     }
     return 0;
 }
@@ -153,6 +179,7 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
     m->map_kvm_fd          = bpf_object__find_map_fd_by_name(m->obj, "meter_kvm_counters");
     m->map_kvm_reasons_fd  = bpf_object__find_map_fd_by_name(m->obj, "kvm_exit_reason_map");
     m->map_rb_fd           = bpf_object__find_map_fd_by_name(m->obj, "meter_egress_rb");
+    m->map_flow_rb_fd      = bpf_object__find_map_fd_by_name(m->obj, "flow_events");
     m->map_policy_mode_fd  = bpf_object__find_map_fd_by_name(m->obj, "policy_mode_map");
     m->map_policy_cidrs_fd = bpf_object__find_map_fd_by_name(m->obj, "policy_deny_cidrs");
     m->map_policy_ports_fd = bpf_object__find_map_fd_by_name(m->obj, "policy_deny_ports");
@@ -160,7 +187,7 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
 
     if (!m->prog_tx || !m->prog_rx ||
         m->map_tap_fd < 0 || m->map_kvm_fd < 0 || m->map_kvm_reasons_fd < 0 ||
-        m->map_rb_fd < 0 || m->map_policy_mode_fd < 0 ||
+        m->map_rb_fd < 0 || m->map_flow_rb_fd < 0 || m->map_policy_mode_fd < 0 ||
         m->map_policy_cidrs_fd < 0 || m->map_policy_ports_fd < 0 ||
         m->map_policy_rl_fd < 0) {
         fprintf(stderr, "meter_bpf: missing expected programs or maps\n");
@@ -175,8 +202,16 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
     m->rb = ring_buffer__new(m->map_rb_fd, rb_trampoline, m, NULL);
     if (!m->rb) {
         fprintf(stderr, "meter_bpf: failed to create ringbuf\n");
+    } else if (ring_buffer__add(m->rb, m->map_flow_rb_fd, flow_rb_trampoline, m) != 0) {
+        fprintf(stderr, "meter_bpf: failed to add flow_events ringbuf\n");
     }
     return m;
+}
+
+void meter_bpf_set_flow_cb(struct meter_bpf_ctx *m, flow_cb_t cb, void *user_data) {
+    if (!m) return;
+    m->flow_cb = cb;
+    m->flow_user_data = user_data;
 }
 
 int meter_bpf_attach_tap(struct meter_bpf_ctx *m, uint32_t ifindex) {

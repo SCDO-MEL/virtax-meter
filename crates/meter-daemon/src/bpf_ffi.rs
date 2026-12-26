@@ -1,4 +1,4 @@
-use meter_common::{EgressEventRaw, KvmCounters, KvmExitStat, LpmIpv4Key, TapCounters};
+use meter_common::{EgressEventRaw, FlowEventRaw, KvmCounters, KvmExitStat, LpmIpv4Key, TapCounters};
 use std::ffi::{CString, c_char, c_void};
 
 #[repr(C)]
@@ -7,6 +7,7 @@ pub struct MeterBpfCtx {
 }
 
 pub type EgressCb = unsafe extern "C" fn(ev: *const EgressEventRaw, user_data: *mut c_void);
+pub type FlowCb = unsafe extern "C" fn(ev: *const FlowEventRaw, user_data: *mut c_void);
 
 unsafe extern "C" {
     pub fn meter_bpf_open_and_load(
@@ -14,6 +15,7 @@ unsafe extern "C" {
         cb: Option<EgressCb>,
         user_data: *mut c_void,
     ) -> *mut MeterBpfCtx;
+    pub fn meter_bpf_set_flow_cb(ctx: *mut MeterBpfCtx, cb: Option<FlowCb>, user_data: *mut c_void);
     pub fn meter_bpf_attach_tap(ctx: *mut MeterBpfCtx, ifindex: u32) -> i32;
     pub fn meter_bpf_detach_tap(ctx: *mut MeterBpfCtx, ifindex: u32) -> i32;
     pub fn meter_bpf_read_tap(ctx: *mut MeterBpfCtx, ifindex: u32, out: *mut TapCounters) -> i32;
@@ -56,6 +58,12 @@ impl LiveBpf {
             Err(format!("failed to open/load eBPF object at {obj_path}"))
         } else {
             Ok(Self { ptr })
+        }
+    }
+
+    pub fn set_flow_cb(&self, cb: FlowCb, user_data: *mut c_void) {
+        unsafe {
+            meter_bpf_set_flow_cb(self.ptr, Some(cb), user_data);
         }
     }
 

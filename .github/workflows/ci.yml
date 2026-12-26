@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-and-ebpf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install eBPF & libbpf build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm libbpf-dev libelf-dev zlib1g-dev linux-headers-generic gcc make pkg-config
+
+      - name: Compile eBPF dataplane & libbpf loader (0 warnings)
+        run: make -C ebpf clean all
+
+      - name: Install Rust toolchain with rustfmt & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (0 warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & HTTP integration tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --workspace

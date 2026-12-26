@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-// virtax-meter v0.3.0 eBPF dataplane — coexists with Virtax TCX programs,
+// virtax-meter v0.5.0 eBPF dataplane — coexists with Virtax TCX programs,
 // enforces LPM Trie CIDR + port deny rules, per-VM token-bucket egress rate
-// limiting (TCX_DROP), and per-VM KVM VM-exit reason telemetry.
+// limiting (TCX_DROP), per-VM KVM VM-exit reason telemetry, and compact
+// RingBuffer real-time flow & policy-drop telemetry (flow_events).
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -21,6 +22,14 @@
 #define REASON_DENIED_CIDR  (1 << 0)
 #define REASON_DENIED_PORT  (1 << 1)
 #define REASON_RATE_LIMITED (1 << 2)
+
+#define FLOW_DIR_EGRESS      0
+#define FLOW_DIR_INGRESS     1
+
+#define ACTION_ALLOW_TCP_SYN 1
+#define ACTION_DROP_CIDR     2
+#define ACTION_DROP_RATE     3
+#define ACTION_DROP_PORT     4
 
 #define RL_ALERT_COOLDOWN_NS 200000000ULL /* 200 ms between throttle ringbuf alerts */
 #define RL_MAX_ELAPSED_NS    10000000000ULL /* clamp 10s to prevent u64 overflow */
@@ -80,7 +89,22 @@ struct egress_event {
     __u8  payload_sample[PAYLOAD_SAMPLE_LEN];
 };
 
-/* Matches /sys/kernel/tracing/events/kvm/kvm_exit/format on Linux 7.0 x86_64 */
+/* Compact real-time kernel flow & policy-drop event (32 bytes, naturally aligned) */
+struct flow_event {
+    __u64 ts_ns;
+    __u32 ifindex;
+    __u32 src_ip;
+    __u32 dst_ip;
+    __u16 src_port;
+    __u16 dst_port;
+    __u32 bytes;
+    __u8  proto;
+    __u8  direction;
+    __u8  action;
+    __u8  pad;
+};
+
+/* Matches /sys/kernel/tracing/events/kvm/kvm_exit/format on Linux 6.18+ / 7.0 x86_64 */
 struct trace_event_raw_kvm_exit {
     __u64 _common;      /* offset 0..7 */
     __u32 exit_reason;  /* offset 8 */
@@ -121,6 +145,11 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1 << 20);
 } meter_egress_rb SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 18); /* 256 KiB compact real-time flow & drop telemetry */
+} flow_events SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -199,6 +228,35 @@ static __always_inline void update_tap(
     c->last_seen_ns = now;
 }
 
+static __always_inline void emit_flow_event(
+    __u64 ts_ns,
+    __u32 ifindex,
+    __u32 src_ip,
+    __u32 dst_ip,
+    __u16 src_port,
+    __u16 dst_port,
+    __u32 bytes,
+    __u8 proto,
+    __u8 direction,
+    __u8 action
+) {
+    struct flow_event *fe = bpf_ringbuf_reserve(&flow_events, sizeof(*fe), 0);
+    if (!fe)
+        return;
+    fe->ts_ns = ts_ns;
+    fe->ifindex = ifindex;
+    fe->src_ip = src_ip;
+    fe->dst_ip = dst_ip;
+    fe->src_port = src_port;
+    fe->dst_port = dst_port;
+    fe->bytes = bytes;
+    fe->proto = proto;
+    fe->direction = direction;
+    fe->action = action;
+    fe->pad = 0;
+    bpf_ringbuf_submit(fe, 0);
+}
+
 SEC("tcx/ingress")
 int virtax_meter_tx(struct __sk_buff *skb) {
     __u32 ifindex = skb->ifindex;
@@ -234,6 +292,7 @@ int virtax_meter_tx(struct __sk_buff *skb) {
     __u32 l4_offset = sizeof(*eth) + ip_hdr_len;
     __u32 payload_offset = 0;
     int emit = 0;
+    int is_tcp_syn = 0;
 
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)ip + ip_hdr_len;
@@ -246,8 +305,12 @@ int virtax_meter_tx(struct __sk_buff *skb) {
         tcp_flags = ((__u8 *)tcp)[13];
         __u32 tcp_hdr_len = tcp->doff * 4;
         payload_offset = l4_offset + tcp_hdr_len;
-        if ((tcp_flags & 0x02) || dst_port == 443)
+        if ((tcp_flags & 0x02) && !(tcp_flags & 0x10)) {
+            is_tcp_syn = 1;
             emit = 1;
+        } else if ((tcp_flags & 0x02) || dst_port == 443) {
+            emit = 1;
+        }
     } else if (ip->protocol == IPPROTO_UDP) {
         struct udphdr *udp = (void *)ip + ip_hdr_len;
         if ((void *)(udp + 1) > data_end) {
@@ -294,11 +357,11 @@ int virtax_meter_tx(struct __sk_buff *skb) {
 
     // 2. Per-microVM in-kernel token-bucket egress rate limiter
     __u8 rate_throttled = 0;
+    int emit_rl = 0;
     if (!policy_enforced) {
         struct meter_ratelimit_cfg *rl = bpf_map_lookup_elem(&policy_ratelimit_map, &ifindex);
         if (rl) {
             __u64 now = bpf_ktime_get_ns();
-            int emit_rl = 0;
             bpf_spin_lock(&rl->lock);
             if (rl->rate_bytes_per_sec > 0) {
                 if (rl->last_ns == 0) {
@@ -337,6 +400,30 @@ int virtax_meter_tx(struct __sk_buff *skb) {
 
     __u8 enforced = (policy_enforced || rate_throttled) ? 1 : 0;
     update_tap(ifindex, pkt_len, 1, policy_enforced, rate_throttled);
+
+    // 3. Emit compact real-time flow_events RingBuffer telemetry
+    __u8 flow_action = 0;
+    if (policy_enforced) {
+        flow_action = hit_cidr ? ACTION_DROP_CIDR : ACTION_DROP_PORT;
+    } else if (rate_throttled && emit_rl) {
+        flow_action = ACTION_DROP_RATE;
+    } else if (!enforced && is_tcp_syn) {
+        flow_action = ACTION_ALLOW_TCP_SYN;
+    }
+    if (flow_action != 0) {
+        emit_flow_event(
+            bpf_ktime_get_ns(),
+            ifindex,
+            ip->saddr,
+            ip->daddr,
+            src_port,
+            dst_port,
+            skb->len,
+            ip->protocol,
+            FLOW_DIR_EGRESS,
+            flow_action
+        );
+    }
 
     if (emit) {
         struct egress_event *ev = bpf_ringbuf_reserve(&meter_egress_rb, sizeof(*ev), 0);

@@ -2,18 +2,15 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-pub fn parse_http_url(url: &str) -> Result<(String, String), String> {
-    let stripped = url
+fn parse_http_url(url: &str) -> Result<(String, String), String> {
+    let trimmed = url.trim();
+    let rest = trimmed
         .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let (host_port, path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, "/"),
+        .ok_or_else(|| format!("only http:// URLs are supported: {trimmed}"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
     };
-    if host_port.is_empty() {
-        return Err(format!("empty host in url: {url}"));
-    }
     let addr = if host_port.contains(':') {
         host_port.to_owned()
     } else {
@@ -38,6 +35,16 @@ pub fn http_request(
     body: Option<&str>,
     timeout_ms: u64,
 ) -> Result<(u16, String), String> {
+    http_request_with_auth(method, url, body, None, timeout_ms)
+}
+
+pub fn http_request_with_auth(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    auth_token: Option<&str>,
+    timeout_ms: u64,
+) -> Result<(u16, String), String> {
     let (addr, path) = parse_http_url(url)?;
     let timeout = Duration::from_millis(timeout_ms.max(100));
     let sock_addr = addr
@@ -50,13 +57,17 @@ pub fn http_request(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let body_bytes = body.unwrap_or("").as_bytes();
+    let auth_hdr = match auth_token.filter(|t| !t.is_empty()) {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body_bytes.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
     };
     stream.write_all(req.as_bytes()).map_err(|e| format!("write headers {addr}: {e}"))?;
     if !body_bytes.is_empty() {

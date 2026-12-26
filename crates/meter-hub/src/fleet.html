@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>virtax-meter v0.4.0 — Multi-Node Fleet Console</title>
+<title>virtax-meter v0.5.0 — Multi-Node Fleet Console</title>
 <style>
   :root {
     --bg: #0b0f17; --card: #121826; --border: #1f2a3d;
@@ -21,8 +21,9 @@
   .pill-warn { background: #78350f; color: var(--amber); }
   .pill-bad { background: #7f1d1d; color: var(--red); }
   .pill-info { background: #1e3a5f; color: var(--cyan); }
-  main { padding: 16px 20px; display: grid; gap: 16px; max-width: 1440px; margin: 0 auto; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .pill-purple { background: #3b0764; color: var(--purple); }
+  main { padding: 16px 20px; display: grid; gap: 16px; max-width: 1480px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; }
   .node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
   .card-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
@@ -46,13 +47,17 @@
   .node-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; font-size: 12px; color: var(--muted); }
   .node-meta b { color: var(--text); }
   pre.ack-box { margin: 0; padding: 10px 14px; background: #090d14; color: var(--cyan); font-size: 12px; overflow-x: auto; }
+  .bar-wrap { width: 140px; height: 8px; background: #1e293b; border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+  .bar-fill { height: 100%; background: var(--cyan); transition: width .2s; }
+  .bar-fill.breached { background: var(--red); }
+  .scroll-panel { max-height: 280px; overflow-y: auto; }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <span class="brand">virtax-meter v0.4.0</span>
-    <span class="sub">Multi-Node Fleet Metering &bull; Cross-Node Lineage Billing &bull; Federated eBPF Enforcement &bull; Cross-Node Audit Verify</span>
+    <span class="brand">virtax-meter v0.5.0</span>
+    <span class="sub">eBPF RingBuffer Flows &bull; Unified CPU/Mem/IO/Net Lineage Cost &bull; Autonomous Anti-Evasion Quotas</span>
   </div>
   <div>
     <span id="sse-pill" class="pill pill-warn">CONNECTING SSE...</span>
@@ -64,8 +69,10 @@
     <div class="card"><div class="card-label">Worker Nodes (Online)</div><div id="k-nodes" class="card-val cyan">0 / 0</div></div>
     <div class="card"><div class="card-label">Fleet microVMs</div><div id="k-vms" class="card-val">0</div></div>
     <div class="card"><div class="card-label">Lineage Families</div><div id="k-lin" class="card-val purple">0</div></div>
-    <div class="card"><div class="card-label">Fleet vCPU Time</div><div id="k-vcpu" class="card-val green">0.00 ms</div></div>
+    <div class="card"><div class="card-label">Fleet vCPU / VMM CPU</div><div id="k-vcpu" class="card-val green">0.00 ms</div></div>
+    <div class="card"><div class="card-label">Fleet RSS Memory</div><div id="k-mem" class="card-val cyan">0 B</div></div>
     <div class="card"><div class="card-label">Fleet TX / RX</div><div id="k-net" class="card-val">0 B / 0 B</div></div>
+    <div class="card"><div class="card-label">Unified Fleet Cost</div><div id="k-usd" class="card-val amber">$0.000000</div></div>
     <div class="card"><div class="card-label">Kernel Drops / Throttled</div><div id="k-enf" class="card-val red">0 / 0 pkts</div></div>
   </section>
 
@@ -79,18 +86,53 @@
 
   <section class="panel">
     <div class="panel-hdr">
-      <span>Cross-Node Lineage &amp; Unified Billing</span>
-      <span class="muted">Parent on worker-0 + Point Fork on worker-1 merged with zero double-counting</span>
+      <span>Cross-Node Lineage &amp; Unified Resource Cost Billing</span>
+      <span class="muted">KVM vCPU + Host /proc CPU/RSS/IO + eBPF Network merged across Point-fork descendants</span>
     </div>
     <table>
       <thead>
         <tr>
           <th>Lineage Root</th><th>Tenant</th><th>Nodes Seen</th><th>Members</th>
-          <th>vCPU (ms)</th><th>TX / RX</th><th>Drops (pkts)</th><th>Throttled (pkts)</th>
+          <th>vCPU / CPU (ms)</th><th>RSS Mem</th><th>TX / RX</th><th>Drops / Thr</th><th>Cost (USD)</th>
         </tr>
       </thead>
       <tbody id="lineage-body"></tbody>
     </table>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Cross-Host Lineage Quotas &amp; Autonomous Anti-Evasion</span>
+      <span id="quota-sub" class="muted">0 active quotas</span>
+    </div>
+    <div class="controls">
+      <input id="q-root" placeholder="lineage_root" size="20">
+      <input id="q-egress" placeholder="max_egress_bytes" value="100000" size="16">
+      <select id="q-action"><option value="quarantine">quarantine (0.0.0.0/0)</option><option value="throttle">throttle (token-bucket)</option></select>
+      <input id="q-bps" placeholder="throttle_bps" value="1024" size="12">
+      <button onclick="setQuota()">Set Lineage Quota</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Lineage Root</th><th>Action</th><th>Egress Usage / Limit</th><th>Cost (USD)</th><th>Status</th><th>Reason</th><th></th></tr>
+      </thead>
+      <tbody id="quota-body"><tr><td colspan="7" class="muted">No lineage quotas configured.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Kernel eBPF Security &amp; Flow Feed</span>
+      <span id="flow-sub" class="muted">BPF_MAP_TYPE_RINGBUF real-time telemetry</span>
+    </div>
+    <div class="scroll-panel">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Node</th><th>VM / Lineage</th><th>Action</th><th>Proto</th><th>Src &rarr; Dst</th><th>Bytes</th><th>Detail</th></tr>
+        </thead>
+        <tbody id="flow-body"><tr><td colspan="8" class="muted">Awaiting kernel RingBuffer events...</td></tr></tbody>
+      </table>
+    </div>
   </section>
 
   <section class="panel">
@@ -132,25 +174,42 @@
 <script>
 const $ = id => document.getElementById(id);
 function fmtBytes(b) {
+  if (b >= 1073741824) return (b/1073741824).toFixed(2) + ' GiB';
   if (b >= 1048576) return (b/1048576).toFixed(2) + ' MiB';
   if (b >= 1024) return (b/1024).toFixed(1) + ' KiB';
   return b + ' B';
 }
 function fmtMs(ns) { return (ns / 1e6).toFixed(2); }
+function fmtUsd(u) { return '$' + (u || 0).toFixed(6); }
 function shortHash(h) { return h ? h.slice(0, 16) : '-'; }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : '-'; }
+
+function actionBadge(act) {
+  if (act === 'QUOTA_BREACH') return '<span class="pill pill-bad">QUOTA_BREACH</span>';
+  if (act === 'DROP_CIDR' || act === 'DROP_PORT') return '<span class="pill pill-bad">' + act + '</span>';
+  if (act === 'DROP_RATE') return '<span class="pill pill-warn">DROP_RATE</span>';
+  if (act === 'ALLOW_SYN') return '<span class="pill pill-ok">ALLOW_SYN</span>';
+  return '<span class="pill pill-info">' + act + '</span>';
+}
 
 function render(snap) {
   const b = snap.bill || {};
   const t = b.totals || {};
+  const c = t.compute || {};
+  const cost = b.cost_usd || {};
   const nodes = snap.nodes || [];
   const pol = snap.policy || {};
+  const quotas = snap.quotas || [];
+  const flows = snap.flows || [];
 
   $('epoch-pill').textContent = 'POLICY EPOCH ' + (pol.policy_epoch || 0);
   $('k-nodes').textContent = (b.online_nodes || 0) + ' / ' + (b.node_count || 0);
   $('k-vms').textContent = b.machine_count || 0;
   $('k-lin').textContent = b.lineage_count || 0;
-  $('k-vcpu').textContent = fmtMs(t.vcpu_ns || 0) + ' ms';
+  $('k-vcpu').textContent = fmtMs(t.vcpu_ns || 0) + ' / ' + ((c.cpu_usage_us || 0) / 1000).toFixed(1) + ' ms';
+  $('k-mem').textContent = fmtBytes(c.mem_rss_bytes || 0);
   $('k-net').textContent = fmtBytes(t.tx_bytes || 0) + ' / ' + fmtBytes(t.rx_bytes || 0);
+  $('k-usd').textContent = fmtUsd(cost.total_usd || 0);
   $('k-enf').textContent = (t.dropped_pkts || 0) + ' / ' + (t.throttled_pkts || 0) + ' pkts';
 
   $('policy-summary').textContent =
@@ -181,6 +240,8 @@ function render(snap) {
 
   const lineages = b.by_lineage || [];
   $('lineage-body').innerHTML = lineages.length ? lineages.map(f => {
+    const fc = (f.totals && f.totals.compute) || {};
+    const fcost = f.cost_usd || {};
     const members = (f.members || []).map(m =>
       m.name + ' (' + m.machine_id.slice(0, 12) + ' @ ' + (m.nodes_seen || []).join(',') + ')'
     ).join('<br>');
@@ -189,12 +250,63 @@ function render(snap) {
       '<td>' + f.tenant + '</td>' +
       '<td>' + (f.nodes_seen || []).map(x => '<span class="pill pill-info">' + x + '</span>').join(' ') + '</td>' +
       '<td>' + members + '</td>' +
-      '<td class="green">' + fmtMs(f.totals.vcpu_ns) + '</td>' +
+      '<td class="green">' + fmtMs(f.totals.vcpu_ns) + ' / ' + ((fc.cpu_usage_us || 0) / 1000).toFixed(1) + '</td>' +
+      '<td class="cyan">' + fmtBytes(fc.mem_rss_bytes || 0) + '</td>' +
       '<td>' + fmtBytes(f.totals.tx_bytes) + ' / ' + fmtBytes(f.totals.rx_bytes) + '</td>' +
-      '<td class="red">' + f.totals.dropped_pkts + '</td>' +
-      '<td class="purple">' + f.totals.throttled_pkts + '</td>' +
+      '<td><span class="red">' + f.totals.dropped_pkts + '</span> / <span class="purple">' + f.totals.throttled_pkts + '</span></td>' +
+      '<td class="amber"><b>' + fmtUsd(fcost.total_usd) + '</b></td>' +
       '</tr>';
-  }).join('') : '<tr><td colspan="8" class="muted">No microVM lineages reported yet.</td></tr>';
+  }).join('') : '<tr><td colspan="9" class="muted">No microVM lineages reported yet.</td></tr>';
+
+  $('quota-sub').textContent = quotas.length + ' active quota(s)';
+  $('quota-body').innerHTML = quotas.length ? quotas.map(q => {
+    const pct = q.max_egress_bytes ? Math.min(100, Math.round((q.current_egress_bytes / q.max_egress_bytes) * 100)) : 0;
+    const statusBadge = q.breached
+      ? '<span class="pill pill-bad">BREACHED / ' + q.action.toUpperCase() + 'D</span>'
+      : '<span class="pill pill-ok">ACTIVE (' + pct + '%)</span>';
+    return '<tr>' +
+      '<td><b class="cyan">' + q.lineage_root + '</b></td>' +
+      '<td>' + q.action + (q.throttle_bps ? ' (' + q.throttle_bps + ' B/s)' : '') + '</td>' +
+      '<td><div class="bar-wrap"><div class="bar-fill ' + (q.breached ? 'breached' : '') + '" style="width:' + pct + '%"></div></div>' +
+      fmtBytes(q.current_egress_bytes) + ' / ' + (q.max_egress_bytes ? fmtBytes(q.max_egress_bytes) : 'n/a') + '</td>' +
+      '<td class="amber">' + fmtUsd(q.current_cost_usd) + '</td>' +
+      '<td>' + statusBadge + '</td>' +
+      '<td class="muted">' + (q.breach_reason || '-') + '</td>' +
+      '<td><button class="danger" onclick="deleteQuota(\'' + q.lineage_root + '\')">Del</button></td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="7" class="muted">No lineage quotas configured.</td></tr>';
+
+  $('flow-sub').textContent = flows.length + ' recent kernel RingBuffer / security events';
+  $('flow-body').innerHTML = flows.length ? flows.map(f =>
+    '<tr>' +
+    '<td class="muted">' + fmtTime(f.ts_ms) + '</td>' +
+    '<td><span class="pill pill-info">' + f.node_id + '</span></td>' +
+    '<td><b>' + (f.vm_name || f.machine_id) + '</b><div class="muted">' + f.lineage_root + '</div></td>' +
+    '<td>' + actionBadge(f.action) + '</td>' +
+    '<td>' + f.proto + '</td>' +
+    '<td>' + f.src_ip + ':' + f.src_port + ' &rarr; ' + f.dst_ip + ':' + f.dst_port + '</td>' +
+    '<td>' + f.bytes + ' B</td>' +
+    '<td class="muted">' + (f.detail || '') + '</td>' +
+    '</tr>'
+  ).join('') : '<tr><td colspan="8" class="muted">Awaiting kernel RingBuffer events...</td></tr>';
+}
+
+async function setQuota() {
+  const body = {
+    lineage_root: $('q-root').value.trim(),
+    max_egress_bytes: parseInt($('q-egress').value.trim() || '0', 10) || null,
+    action: $('q-action').value,
+    throttle_bps: parseInt($('q-bps').value.trim() || '1024', 10) || 1024,
+  };
+  const r = await fetch('/fleet/quota', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  $('ack-out').textContent = await r.text();
+}
+
+async function deleteQuota(lroot) {
+  const r = await fetch('/fleet/quota/' + encodeURIComponent(lroot), { method: 'DELETE' });
+  $('ack-out').textContent = await r.text();
 }
 
 async function broadcastBlock(method) {
@@ -245,6 +357,6 @@ const es = new EventSource('/fleet/events');
 es.onopen = () => { $('sse-pill').textContent = 'SSE LIVE'; $('sse-pill').className = 'pill pill-ok'; };
 es.onerror = () => { $('sse-pill').textContent = 'SSE RECONNECTING'; $('sse-pill').className = 'pill pill-warn'; };
 es.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (e) {} };
-</script>
+<\/script>
 </body>
 </html>

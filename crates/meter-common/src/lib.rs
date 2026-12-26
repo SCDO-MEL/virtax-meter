@@ -14,6 +14,14 @@ pub const REASON_DENIED_CIDR: u8 = 1 << 0;
 pub const REASON_DENIED_PORT: u8 = 1 << 1;
 pub const REASON_RATE_LIMITED: u8 = 1 << 2;
 
+pub const FLOW_DIR_EGRESS: u8 = 0;
+pub const FLOW_DIR_INGRESS: u8 = 1;
+
+pub const ACTION_ALLOW_TCP_SYN: u8 = 1;
+pub const ACTION_DROP_CIDR: u8 = 2;
+pub const ACTION_DROP_RATE: u8 = 3;
+pub const ACTION_DROP_PORT: u8 = 4;
+
 #[cfg(feature = "std")]
 pub mod sha256;
 
@@ -184,6 +192,47 @@ pub struct EgressEventRaw {
     pub payload_sample: [u8; PAYLOAD_SAMPLE_LEN],
 }
 
+/// Compact real-time kernel flow & policy-drop event emitted from `flow_events` ringbuf
+/// (matches C `struct flow_event`, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowEventRaw {
+    pub ts_ns: u64,
+    pub ifindex: u32,
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub bytes: u32,
+    pub proto: u8,
+    pub direction: u8,
+    pub action: u8,
+    pub pad: u8,
+}
+
+/// Human-readable label for a kernel `flow_event.action` code.
+pub fn flow_action_label(action: u8) -> &'static str {
+    match action {
+        ACTION_ALLOW_TCP_SYN => "ALLOW_SYN",
+        ACTION_DROP_CIDR => "DROP_CIDR",
+        ACTION_DROP_RATE => "DROP_RATE",
+        ACTION_DROP_PORT => "DROP_PORT",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Constant-time byte-slice comparison for Bearer token verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +281,31 @@ mod tests {
         assert_eq!(core::mem::size_of::<KvmExitStat>(), 16);
         assert_eq!(core::mem::offset_of!(KvmExitStat, count), 8);
         assert_eq!(core::mem::size_of::<KvmCounters>(), 24);
+        assert_eq!(core::mem::size_of::<FlowEventRaw>(), 32);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, ifindex), 8);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, src_ip), 12);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, dst_ip), 16);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, src_port), 20);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, dst_port), 22);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, bytes), 24);
+        assert_eq!(core::mem::offset_of!(FlowEventRaw, action), 30);
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn flow_action_labels_decode_cleanly() {
+        assert_eq!(flow_action_label(ACTION_ALLOW_TCP_SYN), "ALLOW_SYN");
+        assert_eq!(flow_action_label(ACTION_DROP_CIDR), "DROP_CIDR");
+        assert_eq!(flow_action_label(ACTION_DROP_RATE), "DROP_RATE");
+        assert_eq!(flow_action_label(ACTION_DROP_PORT), "DROP_PORT");
+        assert_eq!(flow_action_label(99), "UNKNOWN");
     }
 
     #[test]
