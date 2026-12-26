@@ -1,16 +1,16 @@
-use meter_common::{EgressEventRaw, KvmCounters, TapCounters};
-use std::ffi::{CString, c_void};
+use meter_common::{EgressEventRaw, KvmCounters, LpmIpv4Key, TapCounters};
+use std::ffi::{CString, c_char, c_void};
 
 #[repr(C)]
 pub struct MeterBpfCtx {
-    _private: [u8; 0],
+    _opaque: [u8; 0],
 }
 
 pub type EgressCb = unsafe extern "C" fn(ev: *const EgressEventRaw, user_data: *mut c_void);
 
 unsafe extern "C" {
     pub fn meter_bpf_open_and_load(
-        obj_path: *const std::ffi::c_char,
+        obj_path: *const c_char,
         cb: Option<EgressCb>,
         user_data: *mut c_void,
     ) -> *mut MeterBpfCtx;
@@ -18,6 +18,12 @@ unsafe extern "C" {
     pub fn meter_bpf_detach_tap(ctx: *mut MeterBpfCtx, ifindex: u32) -> i32;
     pub fn meter_bpf_read_tap(ctx: *mut MeterBpfCtx, ifindex: u32, out: *mut TapCounters) -> i32;
     pub fn meter_bpf_read_kvm(ctx: *mut MeterBpfCtx, tgid: u32, out: *mut KvmCounters) -> i32;
+    pub fn meter_bpf_set_policy_mode(ctx: *mut MeterBpfCtx, ifindex: u32, mode: u32) -> i32;
+    pub fn meter_bpf_clear_policy_mode(ctx: *mut MeterBpfCtx, ifindex: u32) -> i32;
+    pub fn meter_bpf_add_deny_cidr(ctx: *mut MeterBpfCtx, ipv4_be: u32, prefixlen: u32) -> i32;
+    pub fn meter_bpf_del_deny_cidr(ctx: *mut MeterBpfCtx, ipv4_be: u32, prefixlen: u32) -> i32;
+    pub fn meter_bpf_add_deny_port(ctx: *mut MeterBpfCtx, dst_port: u16) -> i32;
+    pub fn meter_bpf_del_deny_port(ctx: *mut MeterBpfCtx, dst_port: u16) -> i32;
     pub fn meter_bpf_poll_ringbuf(ctx: *mut MeterBpfCtx, timeout_ms: i32) -> i32;
     pub fn meter_bpf_close(ctx: *mut MeterBpfCtx);
 }
@@ -27,6 +33,7 @@ pub struct LiveBpf {
 }
 
 unsafe impl Send for LiveBpf {}
+unsafe impl Sync for LiveBpf {}
 
 impl LiveBpf {
     pub fn open(obj_path: &str, cb: EgressCb, user_data: *mut c_void) -> Result<Self, String> {
@@ -60,6 +67,37 @@ impl LiveBpf {
         let mut out = KvmCounters::default();
         let rc = unsafe { meter_bpf_read_kvm(self.ptr, tgid, &mut out) };
         if rc == 0 { Some(out) } else { None }
+    }
+
+    pub fn set_policy_mode(&self, ifindex: u32, mode: u32) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_set_policy_mode(self.ptr, ifindex, mode) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn clear_policy_mode(&self, ifindex: u32) {
+        unsafe {
+            let _ = meter_bpf_clear_policy_mode(self.ptr, ifindex);
+        }
+    }
+
+    pub fn add_deny_cidr(&self, key: LpmIpv4Key) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_add_deny_cidr(self.ptr, key.ipv4_be, key.prefixlen) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn del_deny_cidr(&self, key: LpmIpv4Key) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_del_deny_cidr(self.ptr, key.ipv4_be, key.prefixlen) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn add_deny_port(&self, port: u16) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_add_deny_port(self.ptr, port) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn del_deny_port(&self, port: u16) -> Result<(), i32> {
+        let rc = unsafe { meter_bpf_del_deny_port(self.ptr, port) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     pub fn poll_ringbuf(&self, timeout_ms: i32) -> i32 {

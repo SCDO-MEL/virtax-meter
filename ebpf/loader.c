@@ -17,6 +17,8 @@ struct tap_counters {
     uint64_t tx_bytes;
     uint64_t rx_packets;
     uint64_t rx_bytes;
+    uint64_t tx_dropped_packets;
+    uint64_t tx_dropped_bytes;
     uint64_t last_seen_ns;
 };
 
@@ -24,6 +26,11 @@ struct kvm_counters {
     uint64_t vcpu_run_ns;
     uint64_t vm_exits;
     uint64_t last_entry_ns;
+};
+
+struct lpm_ipv4_key {
+    uint32_t prefixlen;
+    uint32_t ipv4_be;
 };
 
 struct egress_event {
@@ -37,6 +44,9 @@ struct egress_event {
     uint8_t  tcp_flags;
     uint16_t sample_len;
     uint32_t pkt_len;
+    uint8_t  enforced;
+    uint8_t  policy_reason;
+    uint16_t _pad;
     uint8_t  payload_sample[PAYLOAD_SAMPLE_LEN];
 };
 
@@ -57,6 +67,9 @@ struct meter_bpf_ctx {
     int map_tap_fd;
     int map_kvm_fd;
     int map_rb_fd;
+    int map_policy_mode_fd;
+    int map_policy_cidrs_fd;
+    int map_policy_ports_fd;
     int num_cpus;
     struct ring_buffer *rb;
     egress_cb_t cb;
@@ -103,11 +116,16 @@ struct meter_bpf_ctx *meter_bpf_open_and_load(
     struct bpf_program *p_ke = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_entry");
     struct bpf_program *p_kx = bpf_object__find_program_by_name(m->obj, "virtax_meter_kvm_exit");
 
-    m->map_tap_fd = bpf_object__find_map_fd_by_name(m->obj, "meter_tap_counters");
-    m->map_kvm_fd = bpf_object__find_map_fd_by_name(m->obj, "meter_kvm_counters");
-    m->map_rb_fd  = bpf_object__find_map_fd_by_name(m->obj, "meter_egress_rb");
+    m->map_tap_fd          = bpf_object__find_map_fd_by_name(m->obj, "meter_tap_counters");
+    m->map_kvm_fd          = bpf_object__find_map_fd_by_name(m->obj, "meter_kvm_counters");
+    m->map_rb_fd           = bpf_object__find_map_fd_by_name(m->obj, "meter_egress_rb");
+    m->map_policy_mode_fd  = bpf_object__find_map_fd_by_name(m->obj, "policy_mode_map");
+    m->map_policy_cidrs_fd = bpf_object__find_map_fd_by_name(m->obj, "policy_deny_cidrs");
+    m->map_policy_ports_fd = bpf_object__find_map_fd_by_name(m->obj, "policy_deny_ports");
 
-    if (!m->prog_tx || !m->prog_rx || m->map_tap_fd < 0 || m->map_kvm_fd < 0 || m->map_rb_fd < 0) {
+    if (!m->prog_tx || !m->prog_rx ||
+        m->map_tap_fd < 0 || m->map_kvm_fd < 0 || m->map_rb_fd < 0 ||
+        m->map_policy_mode_fd < 0 || m->map_policy_cidrs_fd < 0 || m->map_policy_ports_fd < 0) {
         fprintf(stderr, "meter_bpf: missing expected programs or maps\n");
         bpf_object__close(m->obj);
         free(m);
@@ -182,10 +200,12 @@ int meter_bpf_read_tap(struct meter_bpf_ctx *m, uint32_t ifindex, struct tap_cou
     int rc = bpf_map_lookup_elem(m->map_tap_fd, &ifindex, percpu);
     if (rc == 0) {
         for (int i = 0; i < m->num_cpus; i++) {
-            out->tx_packets += percpu[i].tx_packets;
-            out->tx_bytes   += percpu[i].tx_bytes;
-            out->rx_packets += percpu[i].rx_packets;
-            out->rx_bytes   += percpu[i].rx_bytes;
+            out->tx_packets         += percpu[i].tx_packets;
+            out->tx_bytes           += percpu[i].tx_bytes;
+            out->rx_packets         += percpu[i].rx_packets;
+            out->rx_bytes           += percpu[i].rx_bytes;
+            out->tx_dropped_packets += percpu[i].tx_dropped_packets;
+            out->tx_dropped_bytes   += percpu[i].tx_dropped_bytes;
             if (percpu[i].last_seen_ns > out->last_seen_ns)
                 out->last_seen_ns = percpu[i].last_seen_ns;
         }
@@ -198,6 +218,40 @@ int meter_bpf_read_kvm(struct meter_bpf_ctx *m, uint32_t tgid, struct kvm_counte
     if (!m || !out) return -EINVAL;
     memset(out, 0, sizeof(*out));
     return bpf_map_lookup_elem(m->map_kvm_fd, &tgid, out);
+}
+
+int meter_bpf_set_policy_mode(struct meter_bpf_ctx *m, uint32_t ifindex, uint32_t mode) {
+    if (!m || m->map_policy_mode_fd < 0) return -EINVAL;
+    return bpf_map_update_elem(m->map_policy_mode_fd, &ifindex, &mode, BPF_ANY);
+}
+
+int meter_bpf_clear_policy_mode(struct meter_bpf_ctx *m, uint32_t ifindex) {
+    if (!m || m->map_policy_mode_fd < 0) return -EINVAL;
+    return bpf_map_delete_elem(m->map_policy_mode_fd, &ifindex);
+}
+
+int meter_bpf_add_deny_cidr(struct meter_bpf_ctx *m, uint32_t ipv4_be, uint32_t prefixlen) {
+    if (!m || m->map_policy_cidrs_fd < 0 || prefixlen > 32) return -EINVAL;
+    struct lpm_ipv4_key key = { .prefixlen = prefixlen, .ipv4_be = ipv4_be };
+    uint8_t val = 1;
+    return bpf_map_update_elem(m->map_policy_cidrs_fd, &key, &val, BPF_ANY);
+}
+
+int meter_bpf_del_deny_cidr(struct meter_bpf_ctx *m, uint32_t ipv4_be, uint32_t prefixlen) {
+    if (!m || m->map_policy_cidrs_fd < 0 || prefixlen > 32) return -EINVAL;
+    struct lpm_ipv4_key key = { .prefixlen = prefixlen, .ipv4_be = ipv4_be };
+    return bpf_map_delete_elem(m->map_policy_cidrs_fd, &key);
+}
+
+int meter_bpf_add_deny_port(struct meter_bpf_ctx *m, uint16_t dst_port) {
+    if (!m || m->map_policy_ports_fd < 0) return -EINVAL;
+    uint8_t val = 1;
+    return bpf_map_update_elem(m->map_policy_ports_fd, &dst_port, &val, BPF_ANY);
+}
+
+int meter_bpf_del_deny_port(struct meter_bpf_ctx *m, uint16_t dst_port) {
+    if (!m || m->map_policy_ports_fd < 0) return -EINVAL;
+    return bpf_map_delete_elem(m->map_policy_ports_fd, &dst_port);
 }
 
 int meter_bpf_poll_ringbuf(struct meter_bpf_ctx *m, int timeout_ms) {

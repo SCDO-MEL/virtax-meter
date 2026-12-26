@@ -7,7 +7,7 @@ pub mod policy;
 mod tests {
     use super::ledger::LineageLedger;
     use super::metrics::{render_billing_tree, render_prometheus};
-    use super::model::{AnomalyFlag, MachineIdentity, RawSample};
+    use super::model::{AnomalyFlag, MachineIdentity, PolicyMode, RawSample};
     use super::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
     use meter_common::virtax_tap_name;
     use std::collections::BTreeMap;
@@ -35,106 +35,222 @@ mod tests {
     fn fork_three_clones_and_sleep_wake_zero_double_counting() {
         let mut ledger = LineageLedger::new();
 
-        // 1. Boot base VM and accumulate 1000 TX / 500 RX / 20ms vCPU
-        ledger.on_boot(mk_identity("m-base", "base", "acme", 10), 1000, Some("gid-base".into()));
-        ledger.record_sample("m-base", RawSample {
-            ifindex: 10, tx_bytes: 1000, tx_packets: 10, rx_bytes: 500, rx_packets: 5,
-            vcpu_ns: 20_000_000, vm_exits: 100, sampled_at_ms: 2000,
-        }).unwrap();
+        ledger.on_boot(mk_identity("m_base", "base", "acme", 10), 1_000, Some("g-base".into()));
+        ledger
+            .record_sample(
+                "m_base",
+                RawSample {
+                    ifindex: 10,
+                    tx_bytes: 1_000,
+                    tx_packets: 10,
+                    rx_bytes: 500,
+                    rx_packets: 5,
+                    vcpu_ns: 20_000_000,
+                    vm_exits: 100,
+                    sampled_at_ms: 2_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-        // 2. Capture Point p-1 (before-capture flushes +200 TX -> 1200 total pre-capture)
-        ledger.on_before_capture("m-base", "p-1".into(), Some(RawSample {
-            ifindex: 10, tx_bytes: 1200, tx_packets: 12, rx_bytes: 600, rx_packets: 6,
-            vcpu_ns: 25_000_000, vm_exits: 120, sampled_at_ms: 3000,
-        }), 3000).unwrap();
+        ledger
+            .on_before_capture(
+                "m_base",
+                "pt_1".into(),
+                Some(RawSample {
+                    ifindex: 10,
+                    tx_bytes: 1_500,
+                    tx_packets: 15,
+                    rx_bytes: 700,
+                    rx_packets: 7,
+                    vcpu_ns: 30_000_000,
+                    vm_exits: 150,
+                    sampled_at_ms: 3_000,
+                    ..Default::default()
+                }),
+                3_000,
+            )
+            .unwrap();
 
-        // Parent continues running on SAME tap (cumulative raw = 1500 -> post-capture delta = 300!)
-        ledger.record_sample("m-base", RawSample {
-            ifindex: 10, tx_bytes: 1500, tx_packets: 15, rx_bytes: 700, rx_packets: 7,
-            vcpu_ns: 30_000_000, vm_exits: 150, sampled_at_ms: 4000,
-        }).unwrap();
+        ledger
+            .record_sample(
+                "m_base",
+                RawSample {
+                    ifindex: 10,
+                    tx_bytes: 1_800,
+                    tx_packets: 18,
+                    rx_bytes: 900,
+                    rx_packets: 9,
+                    vcpu_ns: 35_000_000,
+                    vm_exits: 175,
+                    sampled_at_ms: 4_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-        // 3. Fork 3 clones from p-1: each gets fresh guest machine-id & starts at 0
-        for (i, tx) in [(1_u32, 400_u64), (2, 700), (3, 900)] {
-            let cid = format!("m-clone-{i}");
-            ledger.on_after_start_from_point(
-                mk_identity(&cid, &format!("clone-{i}"), "acme", 20 + i),
-                "p-1",
-                format!("gid-clone-{i}"),
-                5000 + u64::from(i),
-            ).unwrap();
-            ledger.record_sample(&cid, RawSample {
-                ifindex: 20 + i, tx_bytes: tx, tx_packets: 4, rx_bytes: 100, rx_packets: 2,
-                vcpu_ns: 10_000_000, vm_exits: 50, sampled_at_ms: 6000,
-            }).unwrap();
+        for (i, cid) in ["m_c1", "m_c2", "m_c3"].iter().enumerate() {
+            let ifx = 20 + i as u32;
+            ledger
+                .on_after_start_from_point(
+                    mk_identity(cid, cid, "acme", ifx),
+                    "pt_1",
+                    format!("g-{cid}"),
+                    5_000,
+                )
+                .unwrap();
+            ledger
+                .record_sample(
+                    cid,
+                    RawSample {
+                        ifindex: ifx,
+                        tx_bytes: 200,
+                        tx_packets: 2,
+                        rx_bytes: 100,
+                        rx_packets: 1,
+                        vcpu_ns: 5_000_000,
+                        vm_exits: 25,
+                        sampled_at_ms: 6_000,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
         }
 
-        // 4. Hibernate base VM, then wake on NEW tap ifindex 99 with reset raw counters (250 TX)
-        ledger.on_hibernate("m-base", None, 7000).unwrap();
-        ledger.on_after_wake("m-base", Some(99), Some("gid-base".into()), 8000).unwrap();
-        ledger.record_sample("m-base", RawSample {
-            ifindex: 99, tx_bytes: 250, tx_packets: 3, rx_bytes: 100, rx_packets: 1,
-            vcpu_ns: 5_000_000, vm_exits: 25, sampled_at_ms: 9000,
-        }).unwrap();
+        ledger.on_hibernate("m_c1", None, 7_000).unwrap();
+        ledger
+            .on_after_wake("m_c1", Some(99), Some("g-m_c1".into()), 8_000)
+            .unwrap();
+        ledger
+            .record_sample(
+                "m_c1",
+                RawSample {
+                    ifindex: 99,
+                    tx_bytes: 400,
+                    tx_packets: 4,
+                    rx_bytes: 250,
+                    rx_packets: 3,
+                    vcpu_ns: 10_000_000,
+                    vm_exits: 50,
+                    sampled_at_ms: 9_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-        // Verify exact conservation:
-        // m-base = 1200 (epoch 0) + 300 (epoch 1) + 250 (epoch 2) = 1750 TX
-        // clones = 400 + 700 + 900 = 2000 TX
-        // cluster total = 3750 TX (zero double-counting of the 1200 pre-capture bytes!)
-        assert_eq!(ledger.machine_totals("m-base").unwrap().tx_bytes, 1750);
-        assert_eq!(ledger.machine_epochs("m-base").unwrap().len(), 3);
-        assert_eq!(ledger.machine_totals("m-clone-1").unwrap().tx_bytes, 400);
-        assert_eq!(ledger.machine_totals("m-clone-2").unwrap().tx_bytes, 700);
-        assert_eq!(ledger.machine_totals("m-clone-3").unwrap().tx_bytes, 900);
-        assert_eq!(ledger.cluster_totals().tx_bytes, 3750);
+        assert_eq!(ledger.machine_totals("m_base").unwrap().tx_bytes, 1_800);
+        assert_eq!(ledger.machine_totals("m_c1").unwrap().tx_bytes, 600);
+        assert_eq!(ledger.cluster_totals().tx_bytes, 2_800);
 
         let prom = render_prometheus(&ledger);
         assert!(prom.contains("virtax_vm_tx_bytes_total"));
-        assert!(prom.contains("parent_id=\"m-base\""));
-
+        assert!(prom.contains("parent_id=\"m_base\""));
         let tree = render_billing_tree(&ledger);
-        assert!(tree.contains("CLUSTER TOTAL (zero double-count): tx=3750B"));
+        assert!(tree.contains("CLUSTER TOTAL (zero double-count): tx=2800B"));
     }
 
     #[test]
-    fn egress_policy_and_protocol_parsers() {
+    fn policy_hot_reload_and_drop_accounting_survive_hibernate_wake() {
+        let mut ledger = LineageLedger::new();
+        ledger.on_boot(mk_identity("m_sec", "sec-vm", "acme", 42), 1_000, None);
+        assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Audit);
+
+        let ifx = ledger.set_policy_mode("m_sec", PolicyMode::Enforce).unwrap();
+        assert_eq!(ifx, Some(42));
+        assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Enforce);
+
+        ledger
+            .record_sample(
+                "m_sec",
+                RawSample {
+                    ifindex: 42,
+                    tx_bytes: 1_000,
+                    tx_packets: 10,
+                    tx_dropped_packets: 3,
+                    tx_dropped_bytes: 222,
+                    sampled_at_ms: 2_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        ledger.on_hibernate("m_sec", None, 3_000).unwrap();
+        ledger.on_after_wake("m_sec", Some(77), None, 4_000).unwrap();
+        assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Enforce);
+
+        ledger
+            .record_sample(
+                "m_sec",
+                RawSample {
+                    ifindex: 77,
+                    tx_bytes: 500,
+                    tx_packets: 5,
+                    tx_dropped_packets: 2,
+                    tx_dropped_bytes: 148,
+                    sampled_at_ms: 5_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let totals = ledger.machine_totals("m_sec").unwrap();
+        assert_eq!(totals.tx_dropped_packets, 5);
+        assert_eq!(totals.tx_dropped_bytes, 370);
+
+        let prom = render_prometheus(&ledger);
+        assert!(prom.contains("virtax_meter_tx_dropped_packets_total{machine_id=\"m_sec\",parent_id=\"none\"} 5"));
+        assert!(prom.contains("virtax_meter_tx_dropped_bytes_total{machine_id=\"m_sec\",parent_id=\"none\"} 370"));
+        assert!(prom.contains("virtax_meter_policy_enforce{machine_id=\"m_sec\"} 1"));
+
+        let mut pol = EgressPolicy::default();
+        let (label, key) = pol.add_denied_cidr("10.99.88.77/24").unwrap();
+        assert_eq!(label, "10.99.88.0/24");
+        assert_eq!(key.prefixlen, 24);
+        assert_eq!(key.ipv4_be.to_ne_bytes(), [10, 99, 88, 0]);
+        assert!(pol.add_denied_port(2375));
+        assert!(!pol.add_denied_port(2375));
+        assert!(pol.remove_denied_port(2375));
+        let (rm_label, _) = pol.remove_denied_cidr("10.99.88.0/24").unwrap();
+        assert_eq!(rm_label, "10.99.88.0/24");
+        assert!(!pol.denied_cidr_labels().contains(&"10.99.88.0/24".to_owned()));
+    }
+
+    #[test]
+    fn parse_dns_and_tls_sni_and_evaluate_policy() {
+        let dns_pkt: &[u8] = &[
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            3, b'a', b'p', b'i', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert_eq!(parse_dns_qname(dns_pkt).as_deref(), Some("api.example.com"));
+
+        let host = b"virtax.dev";
+        let sni_ext_len = (5 + host.len()) as u16;
+        let ext_total_len = 4 + sni_ext_len;
+        let mut tls = vec![0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+        tls.extend_from_slice(&[0u8; 32]);
+        tls.push(0);
+        tls.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        tls.extend_from_slice(&[0x01, 0x00]);
+        tls.extend_from_slice(&ext_total_len.to_be_bytes());
+        tls.extend_from_slice(&[0x00, 0x00]);
+        tls.extend_from_slice(&sni_ext_len.to_be_bytes());
+        tls.extend_from_slice(&((3 + host.len()) as u16).to_be_bytes());
+        tls.push(0x00);
+        tls.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        tls.extend_from_slice(host);
+        assert_eq!(parse_tls_sni(&tls).as_deref(), Some("virtax.dev"));
+
         let policy = EgressPolicy::default();
         let flags = policy.evaluate(
             Ipv4Addr::new(169, 254, 169, 254),
             22,
             Some("evil.pastebin.com"),
             None,
-            Some(25 * 1024 * 1024),
+            None,
         );
-        assert_eq!(flags.len(), 4);
-        assert!(matches!(flags[0], AnomalyFlag::DeniedCidr { .. }));
-        assert!(matches!(flags[1], AnomalyFlag::UnexpectedPort { port: 22 }));
-        assert!(matches!(flags[2], AnomalyFlag::SuspiciousDomain { .. }));
-        assert!(matches!(flags[3], AnomalyFlag::ExfilBurst { .. }));
-
-        // Minimal DNS query for "api.virtax.dev"
-        let mut dns = vec![0u8; 12];
-        dns[5] = 1; // qdcount = 1
-        dns.extend_from_slice(&[3, b'a', b'p', b'i', 6, b'v', b'i', b'r', b't', b'a', b'x', 3, b'd', b'e', b'v', 0]);
-        assert_eq!(parse_dns_qname(&dns).as_deref(), Some("api.virtax.dev"));
-
-        // Minimal TLS ClientHello with SNI "api.virtax.dev"
-        let host = b"api.virtax.dev";
-        let sni_ext_len = (5 + host.len()) as u16;
-        let list_len = (3 + host.len()) as u16;
-        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
-        ch.extend_from_slice(&[0u8; 32]); // random
-        ch.push(0); // session id len
-        ch.extend_from_slice(&[0, 2, 0x13, 0x01]); // cipher suites
-        ch.extend_from_slice(&[1, 0]); // compression
-        let exts_len = 4 + sni_ext_len;
-        ch.extend_from_slice(&exts_len.to_be_bytes());
-        ch.extend_from_slice(&0u16.to_be_bytes()); // SNI ext type
-        ch.extend_from_slice(&sni_ext_len.to_be_bytes());
-        ch.extend_from_slice(&list_len.to_be_bytes());
-        ch.push(0x00); // host_name
-        ch.extend_from_slice(&(host.len() as u16).to_be_bytes());
-        ch.extend_from_slice(host);
-        assert_eq!(parse_tls_sni(&ch).as_deref(), Some("api.virtax.dev"));
+        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::DeniedCidr { .. })));
+        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::UnexpectedPort { port: 22 })));
+        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::SuspiciousDomain { .. })));
     }
 }

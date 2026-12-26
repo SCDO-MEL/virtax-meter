@@ -1,6 +1,6 @@
 use crate::model::{
-    EpochTrigger, MachineIdentity, RawSample, ResourceCounters, SealReason, TenantBillingSummary,
-    UsageEpoch,
+    EpochTrigger, MachineIdentity, PolicyMode, RawSample, ResourceCounters, SealReason,
+    TenantBillingSummary, UsageEpoch,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -26,15 +26,17 @@ struct PointRecord {
 #[derive(Clone, Debug)]
 struct MachineLedger {
     identity: MachineIdentity,
+    policy_mode: PolicyMode,
     epochs: Vec<UsageEpoch>,
     active_epoch_idx: Option<usize>,
     next_epoch_id: u64,
 }
 
 impl MachineLedger {
-    fn new(identity: MachineIdentity) -> Self {
+    fn new(identity: MachineIdentity, policy_mode: PolicyMode) -> Self {
         Self {
             identity,
+            policy_mode,
             epochs: Vec::new(),
             active_epoch_idx: None,
             next_epoch_id: 0,
@@ -93,15 +95,12 @@ impl MachineLedger {
     }
 }
 
-/// Lineage-aware metering ledger guaranteeing:
-/// 1. Zero double-counting across Point capture & N-way Instant Fork.
-/// 2. Zero counter-reset corruption or dropped usage across Hibernate/Wake and Live Migration.
-/// 3. Exact per-epoch, per-machine, per-lineage-tree, and per-tenant attribution.
 #[derive(Default)]
 pub struct LineageLedger {
     machines: BTreeMap<String, MachineLedger>,
     points: BTreeMap<String, PointRecord>,
     ifindex_to_machine: BTreeMap<u32, String>,
+    default_policy_mode: PolicyMode,
 }
 
 impl LineageLedger {
@@ -109,7 +108,51 @@ impl LineageLedger {
         Self::default()
     }
 
-    /// Register a newly booted microVM and open Epoch 0.
+    pub fn with_default_policy_mode(mode: PolicyMode) -> Self {
+        Self {
+            default_policy_mode: mode,
+            ..Self::default()
+        }
+    }
+
+    pub fn default_policy_mode(&self) -> PolicyMode {
+        self.default_policy_mode
+    }
+
+    pub fn set_default_policy_mode(&mut self, mode: PolicyMode) {
+        self.default_policy_mode = mode;
+    }
+
+    pub fn set_policy_mode(
+        &mut self,
+        machine_id: &str,
+        mode: PolicyMode,
+    ) -> Result<Option<u32>, LedgerError> {
+        let m = self
+            .machines
+            .get_mut(machine_id)
+            .ok_or_else(|| LedgerError::UnknownMachine(machine_id.to_owned()))?;
+        m.policy_mode = mode;
+        Ok(m.identity.tap_ifindex)
+    }
+
+    pub fn set_all_policy_mode(&mut self, mode: PolicyMode) -> Vec<(String, Option<u32>)> {
+        self.default_policy_mode = mode;
+        let mut updated = Vec::with_capacity(self.machines.len());
+        for (id, m) in &mut self.machines {
+            m.policy_mode = mode;
+            updated.push((id.clone(), m.identity.tap_ifindex));
+        }
+        updated
+    }
+
+    pub fn policy_mode(&self, machine_id: &str) -> PolicyMode {
+        self.machines
+            .get(machine_id)
+            .map(|m| m.policy_mode)
+            .unwrap_or(self.default_policy_mode)
+    }
+
     pub fn on_boot(
         &mut self,
         identity: MachineIdentity,
@@ -120,7 +163,7 @@ impl LineageLedger {
         if let Some(ifindex) = identity.tap_ifindex {
             self.ifindex_to_machine.insert(ifindex, machine_id.clone());
         }
-        let mut entry = MachineLedger::new(identity);
+        let mut entry = MachineLedger::new(identity, self.default_policy_mode);
         let epoch_id = entry
             .open_epoch(EpochTrigger::Boot, at_ms, guest_machine_id)
             .epoch_id;
@@ -128,10 +171,6 @@ impl LineageLedger {
         epoch_id
     }
 
-    /// Apply a raw eBPF counter sample for a machine.
-    ///
-    /// Computes monotonic deltas safely even if the host tap `ifindex` changed
-    /// (e.g. after wake/replug) or kernel counters reset.
     pub fn record_sample(
         &mut self,
         machine_id: &str,
@@ -151,30 +190,32 @@ impl LineageLedger {
                 tx_packets: sample.tx_packets,
                 rx_bytes: sample.rx_bytes,
                 rx_packets: sample.rx_packets,
+                tx_dropped_packets: sample.tx_dropped_packets,
+                tx_dropped_bytes: sample.tx_dropped_bytes,
                 vcpu_ns: sample.vcpu_ns,
                 vm_exits: sample.vm_exits,
                 egress_flows: 0,
                 egress_anomalies: 0,
             },
-            Some(prev) if prev.ifindex != sample.ifindex => {
-                // Tap was recreated with a new ifindex: treat new counters as fresh delta
-                // starting from 0 so we never subtract old tap values or lose usage.
-                ResourceCounters {
-                    tx_bytes: sample.tx_bytes,
-                    tx_packets: sample.tx_packets,
-                    rx_bytes: sample.rx_bytes,
-                    rx_packets: sample.rx_packets,
-                    vcpu_ns: sample.vcpu_ns.saturating_sub(prev.vcpu_ns),
-                    vm_exits: sample.vm_exits.saturating_sub(prev.vm_exits),
-                    egress_flows: 0,
-                    egress_anomalies: 0,
-                }
-            }
+            Some(prev) if prev.ifindex != sample.ifindex => ResourceCounters {
+                tx_bytes: sample.tx_bytes,
+                tx_packets: sample.tx_packets,
+                rx_bytes: sample.rx_bytes,
+                rx_packets: sample.rx_packets,
+                tx_dropped_packets: sample.tx_dropped_packets,
+                tx_dropped_bytes: sample.tx_dropped_bytes,
+                vcpu_ns: sample.vcpu_ns.saturating_sub(prev.vcpu_ns),
+                vm_exits: sample.vm_exits.saturating_sub(prev.vm_exits),
+                egress_flows: 0,
+                egress_anomalies: 0,
+            },
             Some(prev) => ResourceCounters {
                 tx_bytes: delta_or_reset(prev.tx_bytes, sample.tx_bytes),
                 tx_packets: delta_or_reset(prev.tx_packets, sample.tx_packets),
                 rx_bytes: delta_or_reset(prev.rx_bytes, sample.rx_bytes),
                 rx_packets: delta_or_reset(prev.rx_packets, sample.rx_packets),
+                tx_dropped_packets: delta_or_reset(prev.tx_dropped_packets, sample.tx_dropped_packets),
+                tx_dropped_bytes: delta_or_reset(prev.tx_dropped_bytes, sample.tx_dropped_bytes),
                 vcpu_ns: delta_or_reset(prev.vcpu_ns, sample.vcpu_ns),
                 vm_exits: delta_or_reset(prev.vm_exits, sample.vm_exits),
                 egress_flows: 0,
@@ -184,12 +225,12 @@ impl LineageLedger {
 
         epoch.counters.add_assign(&delta);
         epoch.last_raw = Some(sample);
+        m.identity.tap_ifindex = Some(sample.ifindex);
         self.ifindex_to_machine
             .insert(sample.ifindex, machine_id.to_owned());
         Ok(delta)
     }
 
-    /// Increment flow / anomaly counters on the machine's active epoch.
     pub fn record_egress_event(
         &mut self,
         machine_id: &str,
@@ -207,11 +248,6 @@ impl LineageLedger {
         Ok(epoch.epoch_id)
     }
 
-    /// Triggered by Virtax `before-capture` hook (and Point creation).
-    ///
-    /// Seals the parent's current epoch cleanly at `final_sample`, records the Point
-    /// lineage anchor, and opens a fresh post-capture epoch on the parent seeded with
-    /// `final_sample` as its baseline so subsequent parent bytes are never double-counted.
     pub fn on_before_capture(
         &mut self,
         machine_id: &str,
@@ -245,18 +281,12 @@ impl LineageLedger {
         let new_epoch_id = m
             .open_epoch(EpochTrigger::PostCapture, at_ms, guest_mid)
             .epoch_id;
-        // Carry forward the raw baseline on the SAME running parent tap so the next
-        // sample computes only post-capture deltas!
         if let Some(active) = m.active_epoch_mut() {
             active.last_raw = last_raw;
         }
         Ok(new_epoch_id)
     }
 
-    /// Triggered by Virtax `after-start-from-point` hook when a clone boots from a Point.
-    ///
-    /// Opens Clone Epoch 0 at **zero** usage, linked to `parent_machine_id` and `source_point_id`.
-    /// Pre-capture usage remains exclusively on the parent -> **zero double-counting**.
     pub fn on_after_start_from_point(
         &mut self,
         mut identity: MachineIdentity,
@@ -264,18 +294,22 @@ impl LineageLedger {
         new_guest_machine_id: String,
         at_ms: u64,
     ) -> Result<u64, LedgerError> {
-        if let Some(point) = self.points.get(point_id) {
+        let inherited_mode = if let Some(point) = self.points.get(point_id) {
             identity.parent_machine_id = Some(point.source_machine_id.clone());
             identity.source_point_id = Some(point.point_id.clone());
+            self.machines
+                .get(&point.source_machine_id)
+                .map(|m| m.policy_mode)
+                .unwrap_or(self.default_policy_mode)
         } else {
-            // Allow out-of-band / pre-existing points known via Control API `Placed.from`.
             identity.source_point_id = Some(point_id.to_owned());
-        }
+            self.default_policy_mode
+        };
         let machine_id = identity.machine_id.clone();
         if let Some(ifindex) = identity.tap_ifindex {
             self.ifindex_to_machine.insert(ifindex, machine_id.clone());
         }
-        let mut entry = MachineLedger::new(identity);
+        let mut entry = MachineLedger::new(identity, inherited_mode);
         let epoch_id = entry
             .open_epoch(
                 EpochTrigger::ForkFromPoint,
@@ -287,7 +321,6 @@ impl LineageLedger {
         Ok(epoch_id)
     }
 
-    /// Triggered when a machine hibernates (sleeps). Flushes final sample & seals epoch.
     pub fn on_hibernate(
         &mut self,
         machine_id: &str,
@@ -308,9 +341,6 @@ impl LineageLedger {
             .ok_or_else(|| LedgerError::NoActiveEpoch(machine_id.to_owned()))
     }
 
-    /// Triggered by Virtax `after-wake` hook when a hibernated machine resumes.
-    ///
-    /// Opens a fresh epoch with `last_raw = None` because Virtax recreates the tap device.
     pub fn on_after_wake(
         &mut self,
         machine_id: &str,
@@ -333,7 +363,6 @@ impl LineageLedger {
         Ok(epoch_id)
     }
 
-    /// Triggered on machine stop/removal.
     pub fn on_stop(
         &mut self,
         machine_id: &str,
@@ -384,7 +413,6 @@ impl LineageLedger {
             .collect()
     }
 
-    /// Aggregate exact billing summaries grouped by tenant.
     pub fn tenant_summaries(&self) -> Vec<TenantBillingSummary> {
         let mut by_tenant: BTreeMap<String, TenantBillingSummary> = BTreeMap::new();
         for m in self.machines.values() {
@@ -403,7 +431,6 @@ impl LineageLedger {
         by_tenant.into_values().collect()
     }
 
-    /// Compute grand total across all machines (used to verify conservation / zero double-counting).
     pub fn cluster_totals(&self) -> ResourceCounters {
         let mut total = ResourceCounters::default();
         for m in self.machines.values() {

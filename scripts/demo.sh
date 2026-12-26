@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Live End-to-End Demo for virtax-meter on Virtax + Linux eBPF (target ~2m00s)
+# Live End-to-End Demo for virtax-meter v0.2.0 on Virtax + Linux eBPF (~85s)
 export PATH="$HOME/.local/bin:$PATH"
 : "${VIRTAX_API:=192.168.50.189}"
 if [ -z "${VIRTAX_API_KEY:-}" ] && [ -f "$HOME/virtax/.virtax-state/api-key" ]; then
@@ -26,35 +26,36 @@ banner() {
   echo -e "${BOLD}$1${RESET}"
   echo -e "${CYAN}==========================================================================${RESET}"
 }
-
-step() {
-  echo -e "${GREEN}>>> $1${RESET}"
-}
-
-pause() {
-  sleep "$1"
-}
+step() { echo -e "${GREEN}>>> $1${RESET}"; }
+pause() { sleep "$1"; }
 
 SUDO_RUN() {
-  ssh -o BatchMode=yes virtax-nuc-local "sudo $*"
+  ssh -n -o BatchMode=yes virtax-nuc-local "sudo $*"
 }
 
-cleanup_daemon() {
-  SUDO_RUN "kill \$(cat /tmp/virtax-meter-demo.pid 2>/dev/null) 2>/dev/null || true; rm -f /tmp/virtax-meter-demo.pid /tmp/vm-demo-env" >/dev/null 2>&1 || true
+BASE_ID="" C1="" C2="" PT_ID="" BASE_DISK="" D1="" D2="" PT_DISK=""
+PREV_BPF_STATS=$(sysctl -n kernel.bpf_stats_enabled 2>/dev/null || echo 0)
+
+cleanup_all() {
+  set +e
+  SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=$PREV_BPF_STATS" >/dev/null 2>&1 || true
+  for mid in "$C2" "$C1" "$BASE_ID"; do
+    [ -n "$mid" ] && vx machine stop "$mid" >/dev/null 2>&1 || true; sleep 2; vx machine remove "$mid" --disks >/dev/null 2>&1 || true
+  done
+  [ -n "$PT_ID" ] && vx point remove "$PT_ID" >/dev/null 2>&1 || true
+  for dsk in "$D2" "$D1" "$BASE_DISK" "$PT_DISK"; do
+    [ -n "$dsk" ] && vx disk remove "$dsk" >/dev/null 2>&1 || true
+  done
+  SUDO_RUN "bash -c 'pkill -x virtax-meter 2>/dev/null || true; rm -f /tmp/virtax-meter-demo.pid /tmp/vm-demo-env'" >/dev/null 2>&1 || true
 }
-trap cleanup_daemon EXIT
+trap cleanup_all EXIT
 
 clear
-banner "virtax-meter | Live eBPF Metering, Lineage Billing & Egress Audit on Virtax"
-echo -e "Host Kernel : $(uname -r) ($(uname -m))"
+banner "virtax-meter v0.2.0 | eBPF TCX_DROP Enforcement, Lineage Billing & Web Console"
+echo -e "Host Kernel : $(uname -r) ($(uname -m)) | CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
 echo -e "Virtax CLI  : $(vx version)"
-echo ""
-step "1. Live Virtax Cluster Status"
-vx node list
-pause 3
-
-banner "STEP 2 | Start virtax-meter (TCX BPF_F_BEFORE + KVM vCPU Tracepoints)"
-SUDO_RUN "rm -f $AUDIT_LOG $DAEMON_LOG /tmp/virtax-meter-demo.pid"
+SUDO_RUN "sysctl -w kernel.bpf_stats_enabled=1" >/dev/null
+SUDO_RUN "bash -c 'pkill -x virtax-meter 2>/dev/null || true; rm -f $AUDIT_LOG $DAEMON_LOG /tmp/virtax-meter-demo.pid'"
 umask 077
 cat > /tmp/vm-demo-env <<EOF
 export VIRTAX_API="$VIRTAX_API"
@@ -63,9 +64,10 @@ EOF
 SUDO_RUN "bash -c 'source /tmp/vm-demo-env; nohup $BIN run --bpf-obj $BPF_OBJ --audit-log $AUDIT_LOG > $DAEMON_LOG 2>&1 & echo \$! > /tmp/virtax-meter-demo.pid'"
 sleep 2
 cat "$DAEMON_LOG"
+echo -e "Web Console (GET /) : HTTP $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9464/) | SSE /events + /policy live"
 pause 3
 
-banner "STEP 3 | Boot Base microVM & Prove TCX eBPF Coexistence"
+banner "STEP 1 | Boot Base microVM & Prove TCX BPF_F_BEFORE Coexistence"
 NET_ID=$(vx network list --json | python3 -c 'import sys,json; ns=json.load(sys.stdin)["networks"]; print([n["id"] for n in ns if n["name"]=="meter-net"][0])')
 ALPINE_DISK=$(vx disk list --json | python3 -c 'import sys,json; ds=json.load(sys.stdin)["disks"]; print([d["id"] for d in ds if d["name"]=="meter-alpine"][0])')
 BASE_DISK=$(vx disk copy "$ALPINE_DISK" --name demo-base-disk --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
@@ -73,84 +75,88 @@ vx disk wait "$BASE_DISK" >/dev/null
 BASE_ID=$(vx machine create "$BASE_DISK" --name demo-base --cpus 1 --memory 256M --net "eth0=$NET_ID" --label tenant=acme --json --command /bin/sh -- -c "sleep 600" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 echo "Booted microVM: demo-base ($BASE_ID)"
 sleep 3
-
-step "Verifying bpftool net show: virtax_meter_tx sits BEFORE Virtax at_the_machine"
+step "bpftool net show — virtax_meter_tx sits BEFORE Virtax at_the_machine:"
 SUDO_RUN "bpftool net show" | grep -E "tc:|virtax-x"
-pause 4
+pause 3
 
-banner "STEP 4 | Real Outbound DNS + HTTPS & Zero-Decryption SNI Extraction"
-step "Running real HTTPS requests inside demo-base (example.com, virtax.dev)..."
-vx machine exec "$BASE_ID" -- /bin/sh -c "wget -qO /dev/null https://example.com && wget -qO /dev/null https://virtax.dev && echo 'HTTPS_OK'"
-sleep 2
-step "Live DNS QNAMEs & TLS 1.3 SNIs captured from eBPF ringbuf (zero decryption):"
+banner "STEP 2 | Live AUDIT -> ENFORCE Hot-Toggle (Kernel LPM Trie + TCX_DROP)"
+step "[AUDIT mode] Triggering blocked destination 169.254.169.254:22 (cloud IMDS + port 22)..."
+vx machine exec "$BASE_ID" -- /bin/sh -c "nc -z -w1 169.254.169.254 22 >/dev/null 2>&1 || true"
+sleep 1
+grep '169.254.169.254' "$AUDIT_LOG" | tail -n 1 | python3 -c 'import sys,json; r=json.loads(sys.stdin.read()); print("  AUDIT event:", r["dst_ip"] + ":" + str(r["dst_port"]), "enforced=" + str(r["enforced"]), "reason=" + str(r["policy_reason"]))'
+curl -s http://127.0.0.1:9464/metrics | grep -E 'virtax_meter_(tx_dropped_packets|policy_enforce)' | sed 's/^/  /'
+
+step "Hot-switching demo-base to ENFORCE via POST /policy/mode (zero restart, zero detach)..."
+curl -s -X POST http://127.0.0.1:9464/policy/mode -H 'Content-Type: application/json' \
+  -d "{\"machine_id\":\"$BASE_ID\",\"mode\":\"enforce\"}" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("  /policy ->", d["machines"][0]["name"], "mode=" + d["machines"][0]["mode"], "cidrs=" + str(d["denied_cidrs"]), "ports=" + str(d["denied_ports"]))'
+
+step "[ENFORCE mode] Retrying 169.254.169.254:22 -> DROPPED IN-KERNEL by TCX_DROP:"
+vx machine exec "$BASE_ID" -- /bin/sh -c "nc -z -w1 169.254.169.254 22 >/dev/null 2>&1 || true; nc -z -w1 169.254.169.254 22 >/dev/null 2>&1 || true"
+sleep 1
+echo -e "${RED}  Enforced TCX_DROP ringbuf event:${RESET}"
+grep '169.254.169.254' "$AUDIT_LOG" | grep '"enforced":true' | tail -n 1 | python3 -c 'import sys,json; r=json.loads(sys.stdin.read()); print("  DROP event :", r["dst_ip"] + ":" + str(r["dst_port"]), "enforced=" + str(r["enforced"]), "reason=" + str(r["policy_reason"]))'
+curl -s http://127.0.0.1:9464/metrics | grep -E 'virtax_meter_(tx_dropped_packets|policy_enforce)' | sed 's/^/  /'
+
+step "[ENFORCE mode] Allowed HTTPS traffic (example.com, virtax.dev) STILL SUCCEEDS with DNS + TLS SNI:"
+vx machine exec "$BASE_ID" -- /bin/sh -c "wget -qO /dev/null https://example.com && wget -qO /dev/null https://virtax.dev && echo '  HTTPS_ALLOWED_OK'"
+sleep 1
 python3 - <<'PY'
 import json
-recs = [json.loads(l) for l in open("/tmp/virtax-meter-demo-audit.jsonl")]
-for r in recs:
-    if r.get("dns_qname") or r.get("tls_sni"):
-        print(f"  vm={r['machine_id']} ep={r['epoch_id']} {r['proto']} {r['src_ip']}->{r['dst_ip']}:{r['dst_port']} dns={r['dns_qname']} tls_sni={r['tls_sni']}")
+seen = set()
+for l in open("/tmp/virtax-meter-demo-audit.jsonl"):
+    r = json.loads(l)
+    key = (r.get("dns_qname"), r.get("tls_sni"))
+    if (r.get("dns_qname") or r.get("tls_sni")) and key not in seen:
+        seen.add(key)
+        print(f"  {r['proto']} {r['dst_ip']}:{r['dst_port']} dns={r['dns_qname']} tls_sni={r['tls_sni']} enforced={r['enforced']}")
 PY
 pause 4
 
-banner "STEP 5 | Point Capture + Fork 2 Clones (Zero Double-Counting)"
-step "Capturing Virtax Point from demo-base..."
+banner "STEP 3 | Point Fork (Policy Inheritance) + Hibernate/Wake Auto-Rebind"
 PT_JSON=$(vx machine capture "$BASE_ID" --name demo-point --json)
 PT_ID=$(echo "$PT_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 PT_DISK=$(echo "$PT_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["disks"][0]["disk"])')
-echo "Captured Point: $PT_ID (sealing demo-base Epoch 0)"
-sleep 2
-
-step "Forking demo-clone-1 & demo-clone-2 from Point $PT_ID..."
 D1=$(vx disk copy "$PT_DISK" --name demo-c1-disk --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 D2=$(vx disk copy "$PT_DISK" --name demo-c2-disk --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-vx disk wait "$D1" >/dev/null
-vx disk wait "$D2" >/dev/null
+vx disk wait "$D1" >/dev/null && vx disk wait "$D2" >/dev/null
 C1=$(vx machine create "$D1" --point "$PT_ID" --name demo-clone-1 --net "eth0=$NET_ID" --label tenant=acme --label "from-point=$PT_ID" --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 C2=$(vx machine create "$D2" --point "$PT_ID" --name demo-clone-2 --net "eth0=$NET_ID" --label tenant=acme --label "from-point=$PT_ID" --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-echo "Forked clones: demo-clone-1 ($C1), demo-clone-2 ($C2)"
-sleep 3
-
-step "Guest Service hook regenerates unique /etc/machine-id on fork:"
-echo "  clone-1: $($BIN guest-hook after-start-from-point /tmp/c1-mid /tmp/c1-lin.json)"
-echo "  clone-2: $($BIN guest-hook after-start-from-point /tmp/c2-mid /tmp/c2-lin.json)"
-rm -f /tmp/c1-mid /tmp/c1-lin.json /tmp/c2-mid /tmp/c2-lin.json
-
-step "Running traffic in clone-1 and triggering egress policy alert in clone-2 (169.254.169.254:22)..."
-vx machine exec "$C1" -- /bin/sh -c "wget -qO /dev/null https://example.com && echo 'CLONE1_OK'"
-vx machine exec "$C2" -- /bin/sh -c "wget -qO /dev/null https://example.com; nc -z -w1 169.254.169.254 22 || true; echo 'CLONE2_OK'"
+echo "Captured Point $PT_ID -> Forked demo-clone-1 ($C1) & demo-clone-2 ($C2)"
 sleep 2
 
-echo -e "${RED}>>> Real-Time Egress Policy Alert captured by eBPF:${RESET}"
-python3 - <<'PY'
-import json
-for l in open("/tmp/virtax-meter-demo-audit.jsonl"):
-    r = json.loads(l)
-    if r.get("anomalies"):
-        print("  ALERT:", json.dumps(r))
-PY
-pause 4
-
-banner "STEP 6 | Hibernate & Wake demo-clone-1 (Auto Tap Rebind, Zero Dropped Bytes)"
-step "Hibernating demo-clone-1 ($C1)..."
+step "Hibernate & Wake demo-clone-1 -> ENFORCE mode & TCX_DROP survive tap recreation:"
 vx machine hibernate "$C1" >/dev/null
-sleep 3
-step "Waking demo-clone-1 ($C1)..."
-vx machine wake "$C1" >/dev/null
-sleep 3
-vx machine exec "$C1" -- /bin/sh -c "wget -qO /dev/null https://virtax.dev && echo 'CLONE1_POST_WAKE_OK'"
 sleep 2
-
-step "Daemon log showing seamless detach + reattach on recreated ifindex:"
-tail -n 6 "$DAEMON_LOG"
+vx machine wake "$C1" >/dev/null
+sleep 2
+vx machine exec "$C1" -- /bin/sh -c "wget -qO /dev/null https://virtax.dev && nc -z -w1 169.254.169.254 22 >/dev/null 2>&1 || true"
+vx machine exec "$C2" -- /bin/sh -c "wget -qO /dev/null https://example.com >/dev/null 2>&1"
+sleep 2
+tail -n 6 "$DAEMON_LOG" | sed 's/^/  /'
 pause 4
 
-banner "STEP 7 | Final Lineage-Accurate Billing Tree & Prometheus /metrics"
-$BIN bill
+banner "STEP 4 | Real Kernel eBPF Overhead (bpftool prog show) & Lineage Billing"
+step "Live kernel-measured nanoseconds/call (kernel.bpf_stats_enabled=1):"
+BPFJ=$(SUDO_RUN "bpftool -j prog show")
+python3 -c '
+import json, sys
+progs = json.loads(sys.argv[1])
+print("  " + "PROGRAM".ljust(24) + " " + "TYPE".ljust(12) + " " + "RUN_CNT".rjust(10) + " " + "AVG_NS/CALL".rjust(14))
+print("  " + "-" * 64)
+seen = set()
+for p in progs:
+    name, pid = p.get("name", ""), p.get("id")
+    if pid in seen: continue
+    if (name.startswith("virtax_meter_") or name == "at_the_machine") and p.get("run_cnt", 0) > 0:
+        seen.add(pid)
+        cnt, ns = p["run_cnt"], p["run_time_ns"]
+        t = p.get("type", "?"); print(f"  {name:<24} {t:<12} {cnt:>10} {ns/cnt:>11.1f} ns")
+' "$BPFJ"
 echo ""
-step "Prometheus /metrics (first 16 lines):"
-curl -s http://127.0.0.1:9464/metrics | head -n 16
+step "Final Zero-Double-Count Lineage Billing Tree (virtax-meter bill):"
+$BIN bill
 pause 6
 
 echo ""
-echo -e "${GREEN}${BOLD}Demo complete! Zero double-counting, zero dataplane disruption.${RESET}"
-pause 3
+echo -e "${GREEN}${BOLD}virtax-meter v0.2.0 complete! Kernel TCX_DROP + ns stats + zero double-counting.${RESET}"
+pause 2

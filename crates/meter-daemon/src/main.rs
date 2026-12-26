@@ -1,13 +1,15 @@
 mod bpf_ffi;
 
 use bpf_ffi::LiveBpf;
-use meter_common::{EgressEventRaw, virtax_tap_name};
+use meter_common::{
+    EgressEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT, virtax_tap_name,
+};
 use meter_core::ledger::LineageLedger;
 use meter_core::metrics::{render_billing_tree, render_prometheus};
-use meter_core::model::{EgressAuditRecord, MachineIdentity, RawSample};
+use meter_core::model::{EgressAuditRecord, MachineIdentity, PolicyMode, RawSample};
 use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
 use meter_services::{GuestHook, handle_guest_hook};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
@@ -17,6 +19,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 struct DaemonState {
     ledger: LineageLedger,
@@ -113,6 +117,15 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
         None
     };
 
+    let mut policy_reason = Vec::new();
+    if (ev.policy_reason & REASON_DENIED_CIDR) != 0 {
+        policy_reason.push("DENIED_CIDR".to_owned());
+    }
+    if (ev.policy_reason & REASON_DENIED_PORT) != 0 {
+        policy_reason.push("DENIED_PORT".to_owned());
+    }
+    let enforced = ev.enforced != 0;
+
     let anomalies = st.policy.evaluate(
         dst_ip,
         ev.dst_port,
@@ -140,6 +153,8 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
         bytes: u64::from(ev.pkt_len),
         dns_qname,
         tls_sni,
+        enforced,
+        policy_reason,
         anomalies,
     };
 
@@ -158,18 +173,149 @@ unsafe extern "C" fn on_egress_event(ev_ptr: *const EgressEventRaw, user_data: *
     }
 }
 
-fn handle_http_client(mut stream: TcpStream, state: &Arc<Mutex<DaemonState>>) {
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
+fn build_policy_json(st: &DaemonState) -> Value {
+    let machines: Vec<Value> = st
+        .ledger
+        .all_machines()
+        .into_iter()
+        .map(|(id, _, _)| {
+            let mode = st.ledger.policy_mode(&id.machine_id);
+            json!({
+                "machine_id": id.machine_id,
+                "name": id.name,
+                "tap_name": id.tap_name,
+                "tap_ifindex": id.tap_ifindex,
+                "mode": mode.as_str(),
+            })
+        })
+        .collect();
+
+    json!({
+        "default_mode": st.ledger.default_policy_mode().as_str(),
+        "denied_cidrs": st.policy.denied_cidr_labels(),
+        "denied_ports": st.policy.denied_ports,
+        "machines": machines,
+    })
+}
+
+fn build_snapshot_json(st: &DaemonState) -> Value {
+    let machines: Vec<Value> = st
+        .ledger
+        .all_machines()
+        .into_iter()
+        .map(|(id, epochs, totals)| {
+            json!({
+                "machine_id": id.machine_id,
+                "name": id.name,
+                "tenant": id.tenant,
+                "network": id.network,
+                "tap_name": id.tap_name,
+                "tap_ifindex": id.tap_ifindex,
+                "parent_machine_id": id.parent_machine_id,
+                "source_point_id": id.source_point_id,
+                "mode": st.ledger.policy_mode(&id.machine_id).as_str(),
+                "epoch_count": epochs.len(),
+                "totals": totals,
+            })
+        })
+        .collect();
+
+    json!({
+        "ts_ms": now_ms(),
+        "cluster_totals": st.ledger.cluster_totals(),
+        "machines": machines,
+        "policy": {
+            "default_mode": st.ledger.default_policy_mode().as_str(),
+            "denied_cidrs": st.policy.denied_cidr_labels(),
+            "denied_ports": st.policy.denied_ports,
+        },
+        "recent_audit": st.recent_audit,
+    })
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut header_end = None;
+
+    while buf.len() < 65536 {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+    }
+
+    let hdr_end = header_end?;
+    let header_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+    let first_line = header_str.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let raw_path = parts.next()?.to_owned();
+    let path = raw_path.split('?').next().unwrap_or(&raw_path).to_owned();
+
+    let content_len: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(65536);
+
+    while buf.len() < hdr_end + content_len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_end = (hdr_end + content_len).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[hdr_end..body_end]).to_string();
+    Some((method, path, body))
+}
+
+fn handle_http_client(
+    mut stream: TcpStream,
+    state: Arc<Mutex<DaemonState>>,
+    bpf: Arc<LiveBpf>,
+) {
+    let Some((method, path, req_body)) = read_http_request(&mut stream) else {
         return;
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
 
-    let (status, content_type, body) = match (method, path) {
+    if method == "GET" && path == "/events" {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+        loop {
+            let payload = {
+                let st = state.lock().unwrap();
+                build_snapshot_json(&st).to_string()
+            };
+            let frame = format!("data: {payload}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        return;
+    }
+
+    let (status, content_type, body) = match (method.as_str(), path.as_str()) {
+        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.to_owned()),
         ("GET", "/metrics") => {
             let st = state.lock().unwrap();
             ("200 OK", "text/plain; version=0.0.4", render_prometheus(&st.ledger))
@@ -189,7 +335,149 @@ fn handle_http_client(mut stream: TcpStream, state: &Arc<Mutex<DaemonState>>) {
             }
             ("200 OK", "application/x-ndjson", out)
         }
-        ("GET", "/health") => ("200 OK", "application/json", r#"{"status":"ok"}"#.to_owned() + "\n"),
+        ("GET", "/policy") => {
+            let st = state.lock().unwrap();
+            ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+        }
+        ("POST", "/policy/mode") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed {
+                Ok(v) => {
+                    let mid = v.get("machine_id").and_then(|x| x.as_str()).unwrap_or("*");
+                    let mode_str = v.get("mode").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(mode) = PolicyMode::parse_str(mode_str) {
+                        let mut st = state.lock().unwrap();
+                        if mid == "*" {
+                            let updated = st.ledger.set_all_policy_mode(mode);
+                            for (id, ifx_opt) in updated {
+                                let ifx = ifx_opt.or_else(|| st.attached_ifindexes.get(&id).copied());
+                                if let Some(ifindex) = ifx {
+                                    let _ = bpf.set_policy_mode(ifindex, mode.as_u32());
+                                }
+                            }
+                            eprintln!("[virtax-meter] policy mode updated: ALL machines -> {}", mode.as_str());
+                            ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                        } else {
+                            match st.ledger.set_policy_mode(mid, mode) {
+                                Ok(ifx_opt) => {
+                                    let ifx = ifx_opt.or_else(|| st.attached_ifindexes.get(mid).copied());
+                                    if let Some(ifindex) = ifx {
+                                        let _ = bpf.set_policy_mode(ifindex, mode.as_u32());
+                                    }
+                                    eprintln!("[virtax-meter] policy mode updated: {mid} -> {}", mode.as_str());
+                                    ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                                }
+                                Err(e) => (
+                                    "404 Not Found",
+                                    "application/json",
+                                    json!({"error": e.to_string()}).to_string() + "\n",
+                                ),
+                            }
+                        }
+                    } else {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":"mode must be 'audit' or 'enforce'"}"#.to_owned() + "\n",
+                        )
+                    }
+                }
+                Err(e) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": format!("invalid json: {e}")}).to_string() + "\n",
+                ),
+            }
+        }
+        ("POST", "/policy/cidr") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed.ok().and_then(|v| v.get("cidr").and_then(|x| x.as_str()).map(str::to_owned)) {
+                Some(cidr) => {
+                    let mut st = state.lock().unwrap();
+                    match st.policy.add_denied_cidr(&cidr) {
+                        Ok((label, key)) => {
+                            let _ = bpf.add_deny_cidr(key);
+                            eprintln!("[virtax-meter] added denied CIDR {label} to kernel LPM Trie");
+                            ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                        }
+                        Err(e) => (
+                            "400 Bad Request",
+                            "application/json",
+                            json!({"error": e}).to_string() + "\n",
+                        ),
+                    }
+                }
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing cidr field"}"#.to_owned() + "\n",
+                ),
+            }
+        }
+        ("DELETE", "/policy/cidr") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed.ok().and_then(|v| v.get("cidr").and_then(|x| x.as_str()).map(str::to_owned)) {
+                Some(cidr) => {
+                    let mut st = state.lock().unwrap();
+                    match st.policy.remove_denied_cidr(&cidr) {
+                        Ok((label, key)) => {
+                            let _ = bpf.del_deny_cidr(key);
+                            eprintln!("[virtax-meter] removed denied CIDR {label} from kernel LPM Trie");
+                            ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                        }
+                        Err(e) => (
+                            "400 Bad Request",
+                            "application/json",
+                            json!({"error": e}).to_string() + "\n",
+                        ),
+                    }
+                }
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing cidr field"}"#.to_owned() + "\n",
+                ),
+            }
+        }
+        ("POST", "/policy/port") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed.ok().and_then(|v| v.get("port").and_then(|x| x.as_u64())).and_then(|p| u16::try_from(p).ok()) {
+                Some(port) => {
+                    let mut st = state.lock().unwrap();
+                    st.policy.add_denied_port(port);
+                    let _ = bpf.add_deny_port(port);
+                    eprintln!("[virtax-meter] added denied port {port} to kernel hash map");
+                    ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                }
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing or invalid u16 port field"}"#.to_owned() + "\n",
+                ),
+            }
+        }
+        ("DELETE", "/policy/port") => {
+            let parsed: Result<Value, _> = serde_json::from_str(&req_body);
+            match parsed.ok().and_then(|v| v.get("port").and_then(|x| x.as_u64())).and_then(|p| u16::try_from(p).ok()) {
+                Some(port) => {
+                    let mut st = state.lock().unwrap();
+                    st.policy.remove_denied_port(port);
+                    let _ = bpf.del_deny_port(port);
+                    eprintln!("[virtax-meter] removed denied port {port} from kernel hash map");
+                    ("200 OK", "application/json", build_policy_json(&st).to_string() + "\n")
+                }
+                None => (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"missing or invalid u16 port field"}"#.to_owned() + "\n",
+                ),
+            }
+        }
+        ("GET", "/health") => (
+            "200 OK",
+            "application/json",
+            r#"{"status":"ok","version":"0.2.0"}"#.to_owned() + "\n",
+        ),
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
     };
 
@@ -198,6 +486,19 @@ fn handle_http_client(mut stream: TcpStream, state: &Arc<Mutex<DaemonState>>) {
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
+}
+
+fn sync_policy_maps_initial(bpf: &LiveBpf, policy: &EgressPolicy) {
+    for rule in &policy.denied_cidrs {
+        if let Err(e) = bpf.add_deny_cidr(rule.to_lpm_key()) {
+            eprintln!("[virtax-meter] warning: failed to insert CIDR {}: {e}", rule.label);
+        }
+    }
+    for &port in &policy.denied_ports {
+        if let Err(e) = bpf.add_deny_port(port) {
+            eprintln!("[virtax-meter] warning: failed to insert port {port}: {e}");
+        }
+    }
 }
 
 fn reconcile_once(
@@ -239,6 +540,8 @@ fn reconcile_once(
                                 tx_packets: tc.tx_packets,
                                 rx_bytes: tc.rx_bytes,
                                 rx_packets: tc.rx_packets,
+                                tx_dropped_packets: tc.tx_dropped_packets,
+                                tx_dropped_bytes: tc.tx_dropped_bytes,
                                 vcpu_ns: kc.vcpu_run_ns,
                                 vm_exits: kc.vm_exits,
                                 sampled_at_ms: ts,
@@ -269,7 +572,11 @@ fn reconcile_once(
         };
         let name = m.get("name").and_then(|v| v.as_str()).unwrap_or(mid).to_owned();
         let phase = m.get("phase").and_then(|v| v.as_str()).unwrap_or("unknown").to_owned();
-        let from_point = m.get("from").and_then(|v| v.as_str()).or_else(|| m.get("labels").and_then(|l| l.get("from-point")).and_then(|v| v.as_str())).map(str::to_owned);
+        let from_point = m
+            .get("from")
+            .and_then(|v| v.as_str())
+            .or_else(|| m.get("labels").and_then(|l| l.get("from-point")).and_then(|v| v.as_str()))
+            .map(str::to_owned);
         let tenant = m
             .get("labels")
             .and_then(|l| l.get("tenant"))
@@ -305,6 +612,9 @@ fn reconcile_once(
         let prev_phase = st.machine_phases.get(mid).cloned();
 
         if st.ledger.machine_identity(mid).is_none() {
+            if phase == "removed" || phase == "stopped" || phase == "destroyed" {
+                continue;
+            }
             let ident = MachineIdentity {
                 machine_id: mid.to_owned(),
                 name: name.clone(),
@@ -328,10 +638,10 @@ fn reconcile_once(
                 eprintln!("[virtax-meter] registered ROOT machine {mid} ({name}) tap={tap_name} ifindex={ifindex:?} vmm_pid={vmm_pid:?}");
             }
         } else {
-            // Detect Hibernate / Wake / Stop transitions
             match (prev_phase.as_deref(), phase.as_str()) {
                 (Some("running"), "hibernated") | (Some("hibernating"), "hibernated") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
+                        bpf.clear_policy_mode(old_ifx);
                         bpf.detach_tap(old_ifx);
                     }
                     let _ = st.ledger.on_hibernate(mid, None, ts);
@@ -343,6 +653,7 @@ fn reconcile_once(
                 }
                 (Some("running"), "stopped") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
+                        bpf.clear_policy_mode(old_ifx);
                         bpf.detach_tap(old_ifx);
                     }
                     let _ = st.ledger.on_stop(mid, None, ts);
@@ -359,12 +670,18 @@ fn reconcile_once(
                 let already = st.attached_ifindexes.get(mid).copied();
                 if already != Some(ifx) {
                     if let Some(old) = already {
+                        bpf.clear_policy_mode(old);
                         bpf.detach_tap(old);
                     }
                     match bpf.attach_tap(ifx) {
                         Ok(()) => {
+                            let mode = st.ledger.policy_mode(mid);
+                            let _ = bpf.set_policy_mode(ifx, mode.as_u32());
                             st.attached_ifindexes.insert(mid.to_owned(), ifx);
-                            eprintln!("[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid}");
+                            eprintln!(
+                                "[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid} [mode={}]",
+                                mode.as_str()
+                            );
                         }
                         Err(e) => {
                             eprintln!("[virtax-meter] failed attaching to {tap_name}({ifx}): {e}");
@@ -383,6 +700,8 @@ fn reconcile_once(
                         tx_packets: tc.tx_packets,
                         rx_bytes: tc.rx_bytes,
                         rx_packets: tc.rx_packets,
+                        tx_dropped_packets: tc.tx_dropped_packets,
+                        tx_dropped_bytes: tc.tx_dropped_bytes,
                         vcpu_ns: kc.vcpu_run_ns,
                         vm_exits: kc.vm_exits,
                         sampled_at_ms: ts,
@@ -399,6 +718,7 @@ fn run_live_daemon(args: &[String]) {
     let mut audit_log = "/tmp/virtax-meter-audit.jsonl".to_owned();
     let mut tap_prefix = "virtax-x".to_owned();
     let mut vx_bin = "/home/scdo/.local/bin/vx".to_owned();
+    let mut default_mode = PolicyMode::Audit;
 
     let mut i = 0;
     while i < args.len() {
@@ -408,13 +728,15 @@ fn run_live_daemon(args: &[String]) {
             "--audit-log" if i + 1 < args.len() => { audit_log = args[i + 1].clone(); i += 2; }
             "--tap-prefix" if i + 1 < args.len() => { tap_prefix = args[i + 1].clone(); i += 2; }
             "--vx" if i + 1 < args.len() => { vx_bin = args[i + 1].clone(); i += 2; }
+            "--enforce" => { default_mode = PolicyMode::Enforce; i += 1; }
             _ => { i += 1; }
         }
     }
 
+    let policy = EgressPolicy::default();
     let state = Arc::new(Mutex::new(DaemonState {
-        ledger: LineageLedger::new(),
-        policy: EgressPolicy::default(),
+        ledger: LineageLedger::with_default_policy_mode(default_mode),
+        policy: policy.clone(),
         recent_audit: VecDeque::new(),
         audit_log_path: audit_log.clone(),
         known_points: BTreeSet::new(),
@@ -424,16 +746,25 @@ fn run_live_daemon(args: &[String]) {
 
     // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
     let cb_ptr = Box::into_raw(Box::new(Arc::clone(&state))) as *mut c_void;
-    let bpf = LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object");
-    eprintln!("[virtax-meter] loaded eBPF object {bpf_obj} + KVM tracepoints");
+    let bpf = Arc::new(LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object"));
+    sync_policy_maps_initial(&bpf, &policy);
+    eprintln!(
+        "[virtax-meter] v0.2.0 loaded eBPF {bpf_obj} + KVM tracepoints + LPM Trie policy (default_mode={})",
+        default_mode.as_str()
+    );
 
-    // Start HTTP server (/metrics, /bill, /audit, /health)
+    // Start multi-threaded HTTP server (/, /events SSE, /policy*, /metrics, /bill, /audit, /health)
     let http_state = Arc::clone(&state);
+    let http_bpf = Arc::clone(&bpf);
     let listener = TcpListener::bind(&listen).expect("bind HTTP server");
-    eprintln!("[virtax-meter] HTTP listening on http://{listen} (/metrics, /bill, /audit)");
+    eprintln!("[virtax-meter] HTTP console & API listening on http://{listen} (/, /events, /policy, /metrics, /bill, /audit)");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            handle_http_client(stream, &http_state);
+            let st = Arc::clone(&http_state);
+            let b = Arc::clone(&http_bpf);
+            std::thread::spawn(move || {
+                handle_http_client(stream, st, b);
+            });
         }
     });
 
@@ -518,7 +849,7 @@ fn main() {
         }
         "guest-hook" => run_guest_hook_cmd(&args[2..]),
         _ => {
-            eprintln!("virtax-meter commands: run | bill | audit | watch | guest-hook");
+            eprintln!("virtax-meter v0.2.0 commands: run | bill | audit | watch | guest-hook");
             std::process::exit(1);
         }
     }

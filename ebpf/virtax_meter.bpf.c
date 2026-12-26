@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
-// virtax-meter eBPF dataplane — safely coexists with Virtax's TCX programs.
+// virtax-meter v0.2.0 eBPF dataplane — safely coexists with Virtax's TCX programs
+// and supports per-microVM hot-reloadable active egress enforcement (TCX_DROP).
 //
 // Attach points:
-//   1. SEC("tcx/ingress") virtax_meter_tx -> attached with BPF_F_BEFORE / LinkOrder::first()
-//      ahead of Virtax's at_the_machine (Order::Last). Strictly read-only, returns TCX_NEXT.
+//   1. SEC("tcx/ingress") virtax_meter_tx -> attached with BPF_F_BEFORE ahead of
+//      Virtax's at_the_machine (Order::Last). Returns TCX_DROP when a packet matches
+//      a denied CIDR (LPM Trie) or denied port AND the tap's policy_mode == ENFORCE;
+//      otherwise returns TCX_NEXT so Virtax forwards allowed traffic seamlessly.
 //   2. SEC("tcx/egress")  virtax_meter_rx -> attached on tap egress (no Virtax program).
 //      Strictly read-only, returns TCX_NEXT.
 //   3. SEC("tracepoint/kvm/kvm_entry") & SEC("tracepoint/kvm/kvm_exit") -> per-VMM-PID vCPU ns.
@@ -17,14 +20,22 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-
 #define PAYLOAD_SAMPLE_LEN 384
+
+#define POLICY_MODE_AUDIT   0
+#define POLICY_MODE_ENFORCE 1
+
+#define REASON_NONE        0
+#define REASON_DENIED_CIDR (1 << 0)
+#define REASON_DENIED_PORT (1 << 1)
 
 struct tap_counters {
     __u64 tx_packets;
     __u64 tx_bytes;
     __u64 rx_packets;
     __u64 rx_bytes;
+    __u64 tx_dropped_packets;
+    __u64 tx_dropped_bytes;
     __u64 last_seen_ns;
 };
 
@@ -32,6 +43,11 @@ struct kvm_counters {
     __u64 vcpu_run_ns;
     __u64 vm_exits;
     __u64 last_entry_ns;
+};
+
+struct lpm_ipv4_key {
+    __u32 prefixlen;
+    __u32 ipv4_be;
 };
 
 struct egress_event {
@@ -45,6 +61,9 @@ struct egress_event {
     __u8  tcp_flags;
     __u16 sample_len;
     __u32 pkt_len;
+    __u8  enforced;
+    __u8  policy_reason;
+    __u16 _pad;
     __u8  payload_sample[PAYLOAD_SAMPLE_LEN];
 };
 
@@ -74,7 +93,29 @@ struct {
     __uint(max_entries, 1 << 20); // 1 MiB ringbuf
 } meter_egress_rb SEC(".maps");
 
-static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx) {
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32); // ifindex
+    __type(value, __u32); // 0 = AUDIT, 1 = ENFORCE
+} policy_mode_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct lpm_ipv4_key);
+    __type(value, __u8);
+} policy_deny_cidrs SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u16); // dst_port in host byte order
+    __type(value, __u8);
+} policy_deny_ports SEC(".maps");
+
+static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx, int dropped) {
     struct tap_counters *c = bpf_map_lookup_elem(&meter_tap_counters, &ifindex);
     __u64 now = bpf_ktime_get_ns();
     if (!c) {
@@ -82,6 +123,10 @@ static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx) {
         if (is_tx) {
             init.tx_packets = 1;
             init.tx_bytes = len;
+            if (dropped) {
+                init.tx_dropped_packets = 1;
+                init.tx_dropped_bytes = len;
+            }
         } else {
             init.rx_packets = 1;
             init.rx_bytes = len;
@@ -93,6 +138,10 @@ static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx) {
     if (is_tx) {
         c->tx_packets += 1;
         c->tx_bytes += len;
+        if (dropped) {
+            c->tx_dropped_packets += 1;
+            c->tx_dropped_bytes += len;
+        }
     } else {
         c->rx_packets += 1;
         c->rx_bytes += len;
@@ -103,24 +152,31 @@ static __always_inline void update_tap(__u32 ifindex, __u64 len, int is_tx) {
 SEC("tcx/ingress")
 int virtax_meter_tx(struct __sk_buff *skb) {
     __u32 ifindex = skb->ifindex;
-    update_tap(ifindex, skb->len, 1);
 
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
+    if ((void *)(eth + 1) > data_end) {
+        update_tap(ifindex, skb->len, 1, 0);
         return TCX_NEXT;
-    if (eth->h_proto != bpf_htons(ETH_P_IP))
+    }
+    if (eth->h_proto != bpf_htons(ETH_P_IP)) {
+        update_tap(ifindex, skb->len, 1, 0);
         return TCX_NEXT;
+    }
 
     struct iphdr *ip = (void *)(eth + 1);
-    if ((void *)(ip + 1) > data_end)
+    if ((void *)(ip + 1) > data_end) {
+        update_tap(ifindex, skb->len, 1, 0);
         return TCX_NEXT;
+    }
 
     __u32 ip_hdr_len = ip->ihl * 4;
-    if (ip_hdr_len < sizeof(*ip))
+    if (ip_hdr_len < sizeof(*ip)) {
+        update_tap(ifindex, skb->len, 1, 0);
         return TCX_NEXT;
+    }
 
     __u16 src_port = 0, dst_port = 0;
     __u8 tcp_flags = 0;
@@ -130,8 +186,10 @@ int virtax_meter_tx(struct __sk_buff *skb) {
 
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)ip + ip_hdr_len;
-        if ((void *)(tcp + 1) > data_end)
+        if ((void *)(tcp + 1) > data_end) {
+            update_tap(ifindex, skb->len, 1, 0);
             return TCX_NEXT;
+        }
         src_port = bpf_ntohs(tcp->source);
         dst_port = bpf_ntohs(tcp->dest);
         tcp_flags = ((__u8 *)tcp)[13];
@@ -142,8 +200,10 @@ int virtax_meter_tx(struct __sk_buff *skb) {
             emit = 1;
     } else if (ip->protocol == IPPROTO_UDP) {
         struct udphdr *udp = (void *)ip + ip_hdr_len;
-        if ((void *)(udp + 1) > data_end)
+        if ((void *)(udp + 1) > data_end) {
+            update_tap(ifindex, skb->len, 1, 0);
             return TCX_NEXT;
+        }
         src_port = bpf_ntohs(udp->source);
         dst_port = bpf_ntohs(udp->dest);
         payload_offset = l4_offset + sizeof(*udp);
@@ -151,6 +211,33 @@ int virtax_meter_tx(struct __sk_buff *skb) {
         if (dst_port == 53 || dst_port == 443 || dst_port > 1024)
             emit = 1;
     }
+
+    // In-kernel policy check: LPM Trie CIDR lookup + denied destination port lookup
+    __u8 policy_reason = REASON_NONE;
+    struct lpm_ipv4_key lpm_key = {
+        .prefixlen = 32,
+        .ipv4_be = ip->daddr,
+    };
+    if (bpf_map_lookup_elem(&policy_deny_cidrs, &lpm_key)) {
+        policy_reason |= REASON_DENIED_CIDR;
+    }
+    if (dst_port != 0) {
+        __u16 port_key = dst_port;
+        if (bpf_map_lookup_elem(&policy_deny_ports, &port_key)) {
+            policy_reason |= REASON_DENIED_PORT;
+        }
+    }
+
+    __u8 enforced = 0;
+    if (policy_reason != REASON_NONE) {
+        emit = 1;
+        __u32 *mode = bpf_map_lookup_elem(&policy_mode_map, &ifindex);
+        if (mode && *mode == POLICY_MODE_ENFORCE) {
+            enforced = 1;
+        }
+    }
+
+    update_tap(ifindex, skb->len, 1, enforced);
 
     if (emit) {
         struct egress_event *ev = bpf_ringbuf_reserve(&meter_egress_rb, sizeof(*ev), 0);
@@ -165,6 +252,9 @@ int virtax_meter_tx(struct __sk_buff *skb) {
             ev->tcp_flags = tcp_flags;
             ev->pkt_len = skb->len;
             ev->sample_len = 0;
+            ev->enforced = enforced;
+            ev->policy_reason = policy_reason;
+            ev->_pad = 0;
 
             if (payload_offset > 0 && payload_offset < skb->len) {
                 __u32 avail = skb->len - payload_offset;
@@ -181,17 +271,21 @@ int virtax_meter_tx(struct __sk_buff *skb) {
         }
     }
 
+    if (enforced) {
+        return TCX_DROP;
+    }
+
     return TCX_NEXT;
 }
 
 SEC("tcx/egress")
 int virtax_meter_rx(struct __sk_buff *skb) {
-    update_tap(skb->ifindex, skb->len, 0);
+    update_tap(skb->ifindex, skb->len, 0, 0);
     return TCX_NEXT;
 }
 
 SEC("tracepoint/kvm/kvm_entry")
-int virtax_meter_kvm_entry(void *ctx) {
+int virtax_meter_kvm_entry(void *ctx __attribute__((unused))) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tid = (__u32)pid_tgid;
     __u64 now = bpf_ktime_get_ns();
@@ -200,7 +294,7 @@ int virtax_meter_kvm_entry(void *ctx) {
 }
 
 SEC("tracepoint/kvm/kvm_exit")
-int virtax_meter_kvm_exit(void *ctx) {
+int virtax_meter_kvm_exit(void *ctx __attribute__((unused))) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tid = (__u32)pid_tgid;
     __u32 tgid = (__u32)(pid_tgid >> 32);

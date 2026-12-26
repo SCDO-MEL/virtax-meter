@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>virtax-meter v0.2.0 — Live eBPF Metering &amp; Kernel Enforcement Console</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --border: #233048; --text: #e2e8f0;
+    --muted: #8b9bb4; --cyan: #38bdf8; --green: #34d399; --amber: #fbbf24;
+    --red: #f87171; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+         background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px;
+           border-bottom: 1px solid var(--border); background: #0e1420; }
+  .brand { font-size: 16px; font-weight: 700; color: var(--cyan); letter-spacing: 0.4px; }
+  .sub { color: var(--muted); font-size: 12px; margin-left: 10px; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .pill-ok { background: rgba(52,211,153,0.16); color: var(--green); border: 1px solid rgba(52,211,153,0.4); }
+  .pill-warn { background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.4); }
+  .pill-drop { background: rgba(248,113,113,0.18); color: var(--red); border: 1px solid rgba(248,113,113,0.5); }
+  main { padding: 18px 20px; max-width: 1440px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .card-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .card-val { font-size: 22px; font-weight: 700; margin-top: 6px; color: var(--text); }
+  .card-val.cyan { color: var(--cyan); }
+  .card-val.green { color: var(--green); }
+  .card-val.red { color: var(--red); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 18px; overflow: hidden; }
+  .panel-hdr { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px;
+               border-bottom: 1px solid var(--border); background: #151d2e; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #1b2436; white-space: nowrap; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  tr:hover td { background: rgba(56,189,248,0.04); }
+  button { cursor: pointer; font-family: inherit; font-size: 11px; font-weight: 700; border-radius: 5px;
+           padding: 4px 10px; border: 1px solid var(--border); background: #1b2538; color: var(--text); }
+  button:hover { border-color: var(--cyan); }
+  button.btn-enforce { background: rgba(248,113,113,0.18); color: var(--red); border-color: rgba(248,113,113,0.5); }
+  button.btn-audit { background: rgba(52,211,153,0.16); color: var(--green); border-color: rgba(52,211,153,0.4); }
+  .grid-2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }
+  @media (max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } }
+  .rules { padding: 12px 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .tag { background: #1b2438; border: 1px solid var(--border); padding: 3px 8px; border-radius: 5px; font-size: 12px; }
+  .feed { max-height: 360px; overflow-y: auto; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <span class="brand">virtax-meter v0.2.0</span>
+    <span class="sub">eBPF TCX BPF_F_BEFORE + LPM Trie TCX_DROP + Point-Lineage Billing</span>
+  </div>
+  <div>
+    <span id="sse-status" class="pill pill-warn">CONNECTING SSE...</span>
+    <button onclick="setMode('*', 'enforce')" style="margin-left:8px">ENFORCE ALL</button>
+    <button onclick="setMode('*', 'audit')">AUDIT ALL</button>
+  </div>
+</header>
+<main>
+  <section class="cards">
+    <div class="card"><div class="card-label">Tracked microVMs</div><div id="c-vms" class="card-val cyan">0</div></div>
+    <div class="card"><div class="card-label">Total vCPU Time</div><div id="c-vcpu" class="card-val green">0.00 ms</div></div>
+    <div class="card"><div class="card-label">Cluster TX / RX</div><div id="c-net" class="card-val">0 B / 0 B</div></div>
+    <div class="card"><div class="card-label">Kernel TCX_DROP</div><div id="c-drops" class="card-val red">0 pkts</div></div>
+    <div class="card"><div class="card-label">Egress Flows / Alerts</div><div id="c-flows" class="card-val">0 / 0</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Point-Lineage &amp; Zero-Double-Count Billing DAG</span>
+      <span class="muted">Live per-microVM eBPF counters + hot-toggle AUDIT &lt;-&gt; ENFORCE</span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Machine</th><th>Tenant</th><th>Lineage</th><th>Tap / ifindex</th>
+            <th>Epochs</th><th>TX / RX</th><th>vCPU</th><th>TCX_DROP</th><th>Policy Mode</th>
+          </tr>
+        </thead>
+        <tbody id="vm-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>Live DNS / TLS SNI Egress Audit &amp; Kernel Drop Feed</span>
+        <span class="muted">Ringbuf zero-decryption inspection</span>
+      </div>
+      <div class="feed">
+        <table>
+          <thead>
+            <tr><th>Action</th><th>Machine</th><th>Destination</th><th>DNS / TLS SNI</th><th>Reason</th></tr>
+          </thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hdr">
+        <span>Kernel eBPF Policy Maps (Hot-Reloadable)</span>
+        <span class="muted">BPF_MAP_TYPE_LPM_TRIE + Hash</span>
+      </div>
+      <div class="rules">
+        <span class="muted">Denied CIDRs:</span>
+        <span id="rule-cidrs"></span>
+      </div>
+      <div class="rules" style="border-top:1px solid #1b2436">
+        <span class="muted">Denied Ports:</span>
+        <span id="rule-ports"></span>
+      </div>
+      <div class="rules" style="border-top:1px solid #1b2436">
+        <a href="/metrics" style="color:var(--cyan)">/metrics</a>
+        <a href="/bill" style="color:var(--cyan)">/bill</a>
+        <a href="/policy" style="color:var(--cyan)">/policy</a>
+        <a href="/audit" style="color:var(--cyan)">/audit</a>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+function fmtBytes(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1048576) return (b / 1024).toFixed(1) + " KiB";
+  return (b / 1048576).toFixed(2) + " MiB";
+}
+async function setMode(machineId, mode) {
+  await fetch("/policy/mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ machine_id: machineId, mode: mode })
+  });
+}
+function render(data) {
+  const t = data.cluster_totals;
+  document.getElementById("c-vms").textContent = data.machines.length;
+  document.getElementById("c-vcpu").textContent = (t.vcpu_ns / 1e6).toFixed(2) + " ms";
+  document.getElementById("c-net").textContent = fmtBytes(t.tx_bytes) + " / " + fmtBytes(t.rx_bytes);
+  document.getElementById("c-drops").textContent = t.tx_dropped_packets + " pkts (" + fmtBytes(t.tx_dropped_bytes) + ")";
+  document.getElementById("c-flows").textContent = t.egress_flows + " / " + t.egress_anomalies;
+
+  const vmBody = document.getElementById("vm-rows");
+  vmBody.innerHTML = data.machines.map(m => {
+    const lin = m.parent_machine_id
+      ? "fork(" + m.parent_machine_id.slice(0, 10) + " via " + (m.source_point_id || "?") + ")"
+      : "root";
+    const isEnf = m.mode === "enforce";
+    const nextMode = isEnf ? "audit" : "enforce";
+    return "<tr>"
+      + "<td><strong>" + m.name + "</strong><br><span class='muted'>" + m.machine_id + "</span></td>"
+      + "<td>" + m.tenant + "</td>"
+      + "<td>" + lin + "</td>"
+      + "<td>" + m.tap_name + " <span class='muted'>#" + (m.tap_ifindex || "-") + "</span></td>"
+      + "<td>" + m.epoch_count + "</td>"
+      + "<td>" + fmtBytes(m.totals.tx_bytes) + " / " + fmtBytes(m.totals.rx_bytes) + "</td>"
+      + "<td>" + (m.totals.vcpu_ns / 1e6).toFixed(2) + " ms</td>"
+      + "<td>" + (m.totals.tx_dropped_packets > 0 ? "<span class='pill pill-drop'>" + m.totals.tx_dropped_packets + " pkts</span>" : "<span class='muted'>0</span>") + "</td>"
+      + "<td><button class='" + (isEnf ? "btn-enforce" : "btn-audit") + "' onclick=\"setMode('" + m.machine_id + "','" + nextMode + "')\">"
+      + (isEnf ? "ENFORCE (switch to AUDIT)" : "AUDIT (switch to ENFORCE)") + "</button></td>"
+      + "</tr>";
+  }).join("");
+
+  const auditBody = document.getElementById("audit-rows");
+  auditBody.innerHTML = (data.recent_audit || []).slice().reverse().slice(0, 30).map(ev => {
+    const badge = ev.enforced
+      ? "<span class='pill pill-drop'>TCX_DROP</span>"
+      : (ev.anomalies && ev.anomalies.length > 0
+          ? "<span class='pill pill-warn'>AUDIT</span>"
+          : "<span class='pill pill-ok'>ALLOW</span>");
+    const host = ev.tls_sni ? ("SNI: " + ev.tls_sni) : (ev.dns_qname ? ("DNS: " + ev.dns_qname) : "-");
+    const reason = (ev.policy_reason && ev.policy_reason.length) ? ev.policy_reason.join(",") : "-";
+    return "<tr>"
+      + "<td>" + badge + "</td>"
+      + "<td>" + ev.machine_id.slice(0, 12) + "</td>"
+      + "<td>" + ev.proto + " " + ev.dst_ip + ":" + ev.dst_port + "</td>"
+      + "<td>" + host + "</td>"
+      + "<td>" + reason + "</td>"
+      + "</tr>";
+  }).join("");
+
+  document.getElementById("rule-cidrs").innerHTML = (data.policy.denied_cidrs || []).map(c => "<span class='tag'>" + c + "</span>").join(" ");
+  document.getElementById("rule-ports").innerHTML = (data.policy.denied_ports || []).map(p => "<span class='tag'>port/" + p + "</span>").join(" ");
+}
+
+const es = new EventSource("/events");
+es.onopen = () => {
+  const s = document.getElementById("sse-status");
+  s.textContent = "SSE LIVE";
+  s.className = "pill pill-ok";
+};
+es.onerror = () => {
+  const s = document.getElementById("sse-status");
+  s.textContent = "SSE RECONNECTING...";
+  s.className = "pill pill-warn";
+};
+es.onmessage = (e) => {
+  try { render(JSON.parse(e.data)); } catch (_) {}
+};
+<\/script>
+</body>
+</html>
