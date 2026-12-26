@@ -207,13 +207,49 @@ for name in order:
     print(f"{name:<24}{str(p.get("type", "?")):<12}{cnt:>10}{ns:>14}{avg:>11.1f} ns")
 ' "$BPFJ"
 echo "avg ns/call = run_time_ns / run_cnt   (kernel-measured, not estimated)"
-pause 5
+pause 7
 
 banner "STEP 5 | Lineage Bill: KVM VM-Exit Top-3, Rate Limit, Throttled, Drops"
 $BIN bill
 pause 6
-step '$ virtax-meter verify-audit /tmp/virtax-meter-demo-audit.jsonl'
-$BIN verify-audit "$AUDIT_LOG"
-pause 5
+clear
+banner "STEP 6 | SHA-256 Hash-Chained Audit Log Verification"
+SUDO_RUN "cp $AUDIT_LOG /tmp/virtax-meter-audit.jsonl"
+echo '$ ./target/release/virtax-meter verify-audit /tmp/virtax-meter-audit.jsonl'
+./target/release/virtax-meter verify-audit /tmp/virtax-meter-audit.jsonl
+pause 3
+echo '$ cp /tmp/virtax-meter-audit.jsonl /tmp/audit-tamper-test.jsonl'
+cp /tmp/virtax-meter-audit.jsonl /tmp/audit-tamper-test.jsonl
+python3 - <<'PYEOF'
+from pathlib import Path
+p = Path("/tmp/audit-tamper-test.jsonl")
+lines = p.read_text().splitlines()
+i = len(lines) // 2
+line = lines[i]
+chars = list(line)
+# flip one letter inside a JSON string so the record stays valid JSON
+# and verification fails with a SHA-256 hash mismatch
+flipped = False
+in_str = False
+for j, ch in enumerate(chars):
+    if ch == '"':
+        in_str = not in_str
+        continue
+    if in_str and ch.isalpha():
+        chars[j] = "x" if ch != "x" else "y"
+        flipped = True
+        break
+if not flipped:
+    raise SystemExit("no string character to tamper")
+lines[i] = "".join(chars)
+p.write_text("\n".join(lines) + "\n")
+print(f"  tampered 1 character on middle line {i+1} of {len(lines)}")
+PYEOF
+echo '$ ./target/release/virtax-meter verify-audit /tmp/audit-tamper-test.jsonl || true'
+./target/release/virtax-meter verify-audit /tmp/audit-tamper-test.jsonl || true
+echo '$ rm -f /tmp/audit-tamper-test.jsonl'
+rm -f /tmp/audit-tamper-test.jsonl
+pause 3
 echo -e "${GREEN}${BOLD}virtax-meter v0.3.0 complete: TCX_DROP + token bucket + KVM exit profile + SHA-256 audit chain.${RESET}"
-pause 2
+pause 3.5
+touch /tmp/virtax-meter-demo-done
