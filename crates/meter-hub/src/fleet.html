@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>virtax-meter v0.4.0 — Multi-Node Fleet Console</title>
+<style>
+  :root {
+    --bg: #0b0f17; --card: #121826; --border: #1f2a3d;
+    --text: #e6edf7; --muted: #8b9bb4;
+    --green: #34d399; --red: #f87171; --amber: #fbbf24; --cyan: #38bdf8; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         background: var(--bg); color: var(--text); font-size: 13px; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--border);
+           display: flex; justify-content: space-between; align-items: center; background: #0e1420; }
+  .brand { font-size: 16px; font-weight: 700; color: var(--cyan); }
+  .sub { color: var(--muted); font-size: 12px; margin-left: 10px; }
+  .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .pill-ok { background: #064e3b; color: var(--green); }
+  .pill-warn { background: #78350f; color: var(--amber); }
+  .pill-bad { background: #7f1d1d; color: var(--red); }
+  .pill-info { background: #1e3a5f; color: var(--cyan); }
+  main { padding: 16px 20px; display: grid; gap: 16px; max-width: 1440px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  .card-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .card-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .panel-hdr { padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 700;
+               display: flex; justify-content: space-between; align-items: center; background: #101624; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #182030; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  button { background: #1e293b; color: var(--text); border: 1px solid #334155;
+           border-radius: 5px; padding: 5px 10px; cursor: pointer; font-family: inherit; font-size: 12px; }
+  button:hover { border-color: var(--cyan); color: var(--cyan); }
+  button.danger { border-color: #7f1d1d; color: var(--red); }
+  input, select { background: #0b0f17; color: var(--text); border: 1px solid #334155;
+          border-radius: 5px; padding: 5px 8px; font-family: inherit; font-size: 12px; }
+  .controls { padding: 12px 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; border-bottom: 1px solid #182030; }
+  .green { color: var(--green); } .red { color: var(--red); } .amber { color: var(--amber); }
+  .cyan { color: var(--cyan); } .purple { color: var(--purple); } .muted { color: var(--muted); }
+  .node-card-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .node-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+  .node-meta b { color: var(--text); }
+  pre.ack-box { margin: 0; padding: 10px 14px; background: #090d14; color: var(--cyan); font-size: 12px; overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <span class="brand">virtax-meter v0.4.0</span>
+    <span class="sub">Multi-Node Fleet Metering &bull; Cross-Node Lineage Billing &bull; Federated eBPF Enforcement &bull; Cross-Node Audit Verify</span>
+  </div>
+  <div>
+    <span id="sse-pill" class="pill pill-warn">CONNECTING SSE...</span>
+    <span id="epoch-pill" class="pill pill-info" style="margin-left:6px">POLICY EPOCH 0</span>
+  </div>
+</header>
+<main>
+  <section class="cards">
+    <div class="card"><div class="card-label">Worker Nodes (Online)</div><div id="k-nodes" class="card-val cyan">0 / 0</div></div>
+    <div class="card"><div class="card-label">Fleet microVMs</div><div id="k-vms" class="card-val">0</div></div>
+    <div class="card"><div class="card-label">Lineage Families</div><div id="k-lin" class="card-val purple">0</div></div>
+    <div class="card"><div class="card-label">Fleet vCPU Time</div><div id="k-vcpu" class="card-val green">0.00 ms</div></div>
+    <div class="card"><div class="card-label">Fleet TX / RX</div><div id="k-net" class="card-val">0 B / 0 B</div></div>
+    <div class="card"><div class="card-label">Kernel Drops / Throttled</div><div id="k-enf" class="card-val red">0 / 0 pkts</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Worker Nodes</span>
+      <span id="nodes-sub" class="muted">Awaiting heartbeats...</span>
+    </div>
+    <div id="node-cards" class="node-grid" style="padding:12px 14px;"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Cross-Node Lineage &amp; Unified Billing</span>
+      <span class="muted">Parent on worker-0 + Point Fork on worker-1 merged with zero double-counting</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Lineage Root</th><th>Tenant</th><th>Nodes Seen</th><th>Members</th>
+          <th>vCPU (ms)</th><th>TX / RX</th><th>Drops (pkts)</th><th>Throttled (pkts)</th>
+        </tr>
+      </thead>
+      <tbody id="lineage-body"></tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Federated Kernel Policy Broadcast</span>
+      <span id="policy-summary" class="muted">mode=audit</span>
+    </div>
+    <div class="controls">
+      <input id="p-cidr" placeholder="CIDR e.g. 1.1.1.1/32" size="18">
+      <input id="p-port" placeholder="Port e.g. 4444" size="12">
+      <select id="p-mode"><option value="enforce">enforce</option><option value="audit">audit</option></select>
+      <button onclick="broadcastBlock('POST')">Broadcast Block</button>
+      <button class="danger" onclick="broadcastBlock('DELETE')">Unblock</button>
+      <span style="margin:0 6px;color:#334155">|</span>
+      <input id="rl-mid" placeholder="machine_id or *" value="*" size="14">
+      <input id="rl-rate" placeholder="rate_bps e.g. 65536" value="65536" size="15">
+      <input id="rl-burst" placeholder="burst_bytes" value="16384" size="12">
+      <button onclick="broadcastRateLimit('POST')">Broadcast Rate Limit</button>
+      <button class="danger" onclick="broadcastRateLimit('DELETE')">Clear Rate Limit</button>
+    </div>
+    <pre id="ack-out" class="ack-box">Policy broadcast ACKs will appear here.</pre>
+  </section>
+
+  <section class="panel">
+    <div class="panel-hdr">
+      <span>Cross-Node SHA-256 Audit Chain Integrity</span>
+      <button onclick="verifyFleetAudit()">Verify Fleet Audit</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Node</th><th>Status</th><th>Records</th><th>Hub Max Seq</th><th>Chain Head</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="audit-body">
+        <tr><td colspan="6" class="muted">Click "Verify Fleet Audit" to probe all workers and validate against Hub checkpoints.</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+function fmtBytes(b) {
+  if (b >= 1048576) return (b/1048576).toFixed(2) + ' MiB';
+  if (b >= 1024) return (b/1024).toFixed(1) + ' KiB';
+  return b + ' B';
+}
+function fmtMs(ns) { return (ns / 1e6).toFixed(2); }
+function shortHash(h) { return h ? h.slice(0, 16) : '-'; }
+
+function render(snap) {
+  const b = snap.bill || {};
+  const t = b.totals || {};
+  const nodes = snap.nodes || [];
+  const pol = snap.policy || {};
+
+  $('epoch-pill').textContent = 'POLICY EPOCH ' + (pol.policy_epoch || 0);
+  $('k-nodes').textContent = (b.online_nodes || 0) + ' / ' + (b.node_count || 0);
+  $('k-vms').textContent = b.machine_count || 0;
+  $('k-lin').textContent = b.lineage_count || 0;
+  $('k-vcpu').textContent = fmtMs(t.vcpu_ns || 0) + ' ms';
+  $('k-net').textContent = fmtBytes(t.tx_bytes || 0) + ' / ' + fmtBytes(t.rx_bytes || 0);
+  $('k-enf').textContent = (t.dropped_pkts || 0) + ' / ' + (t.throttled_pkts || 0) + ' pkts';
+
+  $('policy-summary').textContent =
+    'mode=' + (pol.default_mode || 'audit') +
+    ' | cidrs=[' + (pol.blocked_cidrs || []).join(', ') + ']' +
+    ' | ports=[' + (pol.blocked_ports || []).join(', ') + ']';
+
+  $('nodes-sub').textContent = nodes.length + ' registered worker(s)';
+  $('node-cards').innerHTML = nodes.length ? nodes.map(n => {
+    const stClass = n.status === 'online' ? 'pill-ok' : (n.status === 'stale' ? 'pill-warn' : 'pill-bad');
+    const syncClass = n.policy_synced ? 'pill-ok' : 'pill-warn';
+    const bpfAvg = (n.bpf_prog_stats && n.bpf_prog_stats.length)
+      ? n.bpf_prog_stats.map(p => p.name + ': ' + p.avg_ns.toFixed(0) + 'ns').slice(0, 2).join(', ')
+      : 'n/a';
+    return '<div class="card">' +
+      '<div class="node-card-hdr"><b class="cyan">' + n.node_id + '</b>' +
+      '<div><span class="pill ' + stClass + '">' + n.status.toUpperCase() + '</span> ' +
+      '<span class="pill ' + syncClass + '">ep ' + n.policy_epoch + '</span></div></div>' +
+      '<div class="node-meta">' +
+      '<div>VMs: <b>' + n.active_vm_count + ' active / ' + n.total_vm_count + '</b></div>' +
+      '<div>vCPU: <b class="green">' + fmtMs(n.total_vcpu_ns) + ' ms</b></div>' +
+      '<div>TX/RX: <b>' + fmtBytes(n.total_tx_bytes) + ' / ' + fmtBytes(n.total_rx_bytes) + '</b></div>' +
+      '<div>Drops/Thr: <b class="red">' + n.total_dropped_pkts + ' / ' + n.total_throttled_pkts + '</b></div>' +
+      '<div>eBPF: <b>' + bpfAvg + '</b></div>' +
+      '<div>Audit: <b>seq ' + (n.audit_head ? n.audit_head.seq : 0) + ' (' + shortHash(n.audit_head && n.audit_head.chain_hash) + ')</b></div>' +
+      '</div></div>';
+  }).join('') : '<div class="muted">No worker agents connected yet. Start workers with --hub http://&lt;hub&gt;:9110</div>';
+
+  const lineages = b.by_lineage || [];
+  $('lineage-body').innerHTML = lineages.length ? lineages.map(f => {
+    const members = (f.members || []).map(m =>
+      m.name + ' (' + m.machine_id.slice(0, 12) + ' @ ' + (m.nodes_seen || []).join(',') + ')'
+    ).join('<br>');
+    return '<tr>' +
+      '<td><b class="cyan">' + f.root_name + '</b><div class="muted">' + f.lineage_root + '</div></td>' +
+      '<td>' + f.tenant + '</td>' +
+      '<td>' + (f.nodes_seen || []).map(x => '<span class="pill pill-info">' + x + '</span>').join(' ') + '</td>' +
+      '<td>' + members + '</td>' +
+      '<td class="green">' + fmtMs(f.totals.vcpu_ns) + '</td>' +
+      '<td>' + fmtBytes(f.totals.tx_bytes) + ' / ' + fmtBytes(f.totals.rx_bytes) + '</td>' +
+      '<td class="red">' + f.totals.dropped_pkts + '</td>' +
+      '<td class="purple">' + f.totals.throttled_pkts + '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="8" class="muted">No microVM lineages reported yet.</td></tr>';
+}
+
+async function broadcastBlock(method) {
+  const body = {};
+  if ($('p-cidr').value.trim()) body.cidr = $('p-cidr').value.trim();
+  if ($('p-port').value.trim()) body.port = parseInt($('p-port').value.trim(), 10);
+  if (method === 'POST') body.mode = $('p-mode').value;
+  const r = await fetch('/fleet/policy/block', {
+    method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  $('ack-out').textContent = await r.text();
+}
+
+async function broadcastRateLimit(method) {
+  const body = {
+    machine_id: $('rl-mid').value.trim() || '*',
+    rate_bps: parseInt($('rl-rate').value.trim() || '0', 10),
+    burst_bytes: parseInt($('rl-burst').value.trim() || '0', 10),
+  };
+  const r = await fetch('/fleet/policy/ratelimit', {
+    method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  $('ack-out').textContent = await r.text();
+}
+
+async function verifyFleetAudit() {
+  const r = await fetch('/fleet/audit/verify');
+  const d = await r.json();
+  const rows = (d.results || []).map(x => {
+    const badge = x.ok
+      ? '<span class="pill pill-ok">VERIFIED</span>'
+      : (x.rollback_detected
+          ? '<span class="pill pill-bad">ROLLBACK</span>'
+          : '<span class="pill pill-bad">TAMPERED</span>');
+    return '<tr>' +
+      '<td><b>' + x.node_id + '</b></td>' +
+      '<td>' + badge + '</td>' +
+      '<td>' + x.records + '</td>' +
+      '<td>' + x.hub_max_seq + '</td>' +
+      '<td>' + shortHash(x.head) + '</td>' +
+      '<td class="' + (x.ok ? 'green' : 'red') + '">' + (x.error || 'SHA-256 chain & Hub checkpoint valid') + '</td>' +
+      '</tr>';
+  });
+  $('audit-body').innerHTML = rows.length ? rows.join('') : '<tr><td colspan="6" class="muted">No worker nodes registered.</td></tr>';
+}
+
+const es = new EventSource('/fleet/events');
+es.onopen = () => { $('sse-pill').textContent = 'SSE LIVE'; $('sse-pill').className = 'pill pill-ok'; };
+es.onerror = () => { $('sse-pill').textContent = 'SSE RECONNECTING'; $('sse-pill').className = 'pill pill-warn'; };
+es.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (e) {} };
+</script>
+</body>
+</html>

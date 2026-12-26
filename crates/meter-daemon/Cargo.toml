@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 meter-common = { path = "../meter-common" }
 meter-core = { path = "../meter-core" }
+meter-hub = { path = "../meter-hub" }
 meter-services = { path = "../meter-services" }
 serde_json.workspace = true

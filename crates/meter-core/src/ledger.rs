@@ -106,6 +106,7 @@ pub struct LineageLedger {
     points: BTreeMap<String, PointRecord>,
     ifindex_to_machine: BTreeMap<u32, String>,
     default_policy_mode: PolicyMode,
+    default_rate_limit: RateLimit,
 }
 
 impl LineageLedger {
@@ -170,11 +171,62 @@ impl LineageLedger {
         Ok(m.identity.tap_ifindex)
     }
 
+    pub fn set_all_rate_limit(&mut self, limit: RateLimit) -> Vec<(String, Option<u32>)> {
+        let normalized = if limit.is_limited() {
+            RateLimit::new(limit.rate_bytes_per_sec, limit.burst_bytes)
+        } else {
+            RateLimit::default()
+        };
+        self.default_rate_limit = normalized;
+        let mut updated = Vec::with_capacity(self.machines.len());
+        for (id, m) in &mut self.machines {
+            m.rate_limit = normalized;
+            updated.push((id.clone(), m.identity.tap_ifindex));
+        }
+        updated
+    }
+
     pub fn rate_limit(&self, machine_id: &str) -> RateLimit {
         self.machines
             .get(machine_id)
             .map(|m| m.rate_limit)
-            .unwrap_or_default()
+            .unwrap_or(self.default_rate_limit)
+    }
+
+    /// Record a cluster-wide point -> source machine mapping (e.g. captured on another worker).
+    pub fn register_point_parent(&mut self, point_id: String, source_machine_id: String) {
+        self.points.entry(point_id.clone()).or_insert(PointRecord {
+            point_id,
+            source_machine_id,
+            _captured_at_ms: 0,
+            _sealed_epoch_id: 0,
+        });
+    }
+
+    /// Walk parent_machine_id up to the root machine of this lineage family.
+    pub fn lineage_root(&self, machine_id: &str) -> String {
+        let mut cur = machine_id.to_owned();
+        let mut depth = 0;
+        while depth < 32 {
+            let parent = self
+                .machines
+                .get(&cur)
+                .and_then(|m| m.identity.parent_machine_id.as_deref())
+                .or_else(|| {
+                    self.machines
+                        .get(&cur)
+                        .and_then(|m| m.identity.source_point_id.as_deref())
+                        .and_then(|pt| self.points.get(pt).map(|p| p.source_machine_id.as_str()))
+                });
+            match parent {
+                Some(p) if p != cur => {
+                    cur = p.to_owned();
+                    depth += 1;
+                }
+                _ => break,
+            }
+        }
+        cur
     }
 
     /// Replace the latest per-reason KVM VM-exit profile for a machine.
@@ -233,6 +285,7 @@ impl LineageLedger {
             self.ifindex_to_machine.insert(ifindex, machine_id.clone());
         }
         let mut entry = MachineLedger::new(identity, self.default_policy_mode);
+        entry.rate_limit = self.default_rate_limit;
         let epoch_id = entry
             .open_epoch(EpochTrigger::Boot, at_ms, guest_machine_id)
             .epoch_id;
@@ -389,7 +442,7 @@ impl LineageLedger {
             .as_deref()
             .and_then(|p| self.machines.get(p))
             .map(|m| m.rate_limit)
-            .unwrap_or_default();
+            .unwrap_or(self.default_rate_limit);
         let mut entry = MachineLedger::new(identity, inherited_mode);
         entry.rate_limit = inherited_limit;
         let epoch_id = entry

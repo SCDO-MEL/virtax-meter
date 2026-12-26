@@ -1,4 +1,4 @@
-# virtax-meter (v0.3.0)
+# virtax-meter (v0.4.0)
 
 **Per-microVM eBPF Metering, In-Kernel `TCX_DROP` Egress Enforcement, Token-Bucket Rate Limiting, KVM VM-Exit Profiling, SHA-256 Hash-Chained Audit, Lineage-Accurate Billing & Interactive Web Console for [Virtax](https://virtax.dev).**
 
@@ -18,6 +18,65 @@ Virtax unlocks sub-second **Point Capture**, **Instant Fork** (`vx machine creat
 
 ---
 
+
+## What's New in v0.4.0 — Multi-Node Fleet Metering & Federated eBPF Control Plane
+
+`virtax-meter v0.4.0` scales from a single Virtax host to a **multi-node Virtax fleet** (`worker-0`, `worker-1`, ... `worker-N`) via the new `meter-hub` control plane crate:
+
+```mermaid
+flowchart LR
+    subgraph W0["Virtax Worker Host 0 (worker-0)"]
+        VM0["Parent microVM (mch_root)"] --> BPF0["eBPF TCX_DROP + Token Bucket + KVM Tracepoints"]
+        BPF0 --> A0["virtax-meter run\n--node-id worker-0\n--hub http://hub:9110"]
+    end
+    subgraph W1["Virtax Worker Host 1 (worker-1)"]
+        VM1["Forked microVM (mch_fork from Point)"] --> BPF1["eBPF TCX_DROP + Token Bucket + KVM Tracepoints"]
+        BPF1 --> A1["virtax-meter run\n--node-id worker-1\n--hub http://hub:9110"]
+    end
+    subgraph HUB["virtax-meter hub (:9110)"]
+        AGG["FleetAggregator\nCross-Node Lineage Billing\nPolicy Epoch Auto-Reconcile\nMonotonic SHA-256 Checkpoints"]
+        UI["Fleet Web Console (GET / + SSE /fleet/events)\nPrometheus (GET /fleet/metrics)"]
+    end
+    A0 -->|"POST /fleet/ingest (1s)\n+ pull desired_policy"| AGG
+    A1 -->|"POST /fleet/ingest (1s)\n+ pull desired_policy"| AGG
+    AGG -->|"Broadcast POST /policy/block & /policy/ratelimit\nProbe GET /audit/verify"| A0
+    AGG -->|"Broadcast POST /policy/block & /policy/ratelimit\nProbe GET /audit/verify"| A1
+```
+
+### Multi-Node Capabilities
+- **Cross-Node Lineage & Migration Billing (`GET /fleet/bill`, `GET /fleet/lineage`)**: Merges a parent microVM running on `worker-0` and its Virtax Point fork running on `worker-1` under a single unified `lineage_root` bill with per-node contribution breakdown and **zero double-counting** (and tracks `nodes_seen: ["worker-0", "worker-1"]` across live migrations).
+- **Federated Kernel Policy Broadcast & Auto-Reconcile (`POST/DELETE /fleet/policy/block`, `POST/DELETE /fleet/policy/ratelimit`, `GET /fleet/policy`)**: Broadcasts LPM Trie CIDR/port `TCX_DROP` rules and token-bucket rate limits to all online workers with per-node ACKs and a monotonic `policy_epoch`. Any worker that restarts or reconnects behind NAT automatically receives `desired_policy` in its `/fleet/ingest` response and reconciles its local eBPF maps immediately.
+- **Cross-Node Tamper-Evident Audit Verification (`GET /fleet/audit/verify`)**: Probes every worker's `/audit/verify` endpoint AND cross-checks each worker's `(seq, chain_hash)` against the Hub's monotonic checkpoint history — catching **both** on-disk byte tampering and silent log truncation/rollback.
+- **Multi-Node Fleet Web Console (`GET /` + `GET /fleet/events` SSE) & Fleet Prometheus (`GET /fleet/metrics`)**: Zero-dependency dark-theme dashboard displaying live worker node cards, cross-node lineage billing, interactive policy broadcast with per-node ACKs, and one-click fleet audit verification.
+
+### 2-Server Deployment Quickstart (boxd Multi-Node Cluster)
+
+```bash
+# 1. Start the Fleet Hub on node-0 (listens on :9110)
+./deploy/multi-node-quickstart.sh hub --listen 0.0.0.0:9110
+
+# 2. Start Worker Agent on worker-0
+sudo ./deploy/multi-node-quickstart.sh worker \
+  --node-id worker-0 --hub http://<NODE0_IP>:9110 --agent-url http://<NODE0_IP>:9464
+
+# 3. Start Worker Agent on worker-1
+sudo ./deploy/multi-node-quickstart.sh worker \
+  --node-id worker-1 --hub http://<NODE0_IP>:9110 --agent-url http://<NODE1_IP>:9464
+
+# 4. Inspect fleet status, cross-node lineage bill, federated policy, and audit integrity
+curl -s http://<NODE0_IP>:9110/fleet/nodes | jq
+curl -s http://<NODE0_IP>:9110/fleet/bill | jq
+curl -s http://<NODE0_IP>:9110/fleet/lineage | jq
+curl -s -X POST http://<NODE0_IP>:9110/fleet/policy/block \
+  -H 'Content-Type: application/json' \
+  -d '{"cidr":"169.254.169.254/32","port":22,"mode":"enforce"}' | jq
+curl -s -X POST http://<NODE0_IP>:9110/fleet/policy/ratelimit \
+  -H 'Content-Type: application/json' \
+  -d '{"machine_id":"*","rate_bps":65536,"burst_bytes":16384}' | jq
+curl -s http://<NODE0_IP>:9110/fleet/audit/verify | jq
+```
+
+---
 ## Architecture (v0.3.0)
 
 ```mermaid
