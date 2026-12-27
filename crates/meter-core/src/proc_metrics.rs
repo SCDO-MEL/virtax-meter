@@ -32,14 +32,13 @@ pub fn parse_proc_status_mem_bytes(status_content: &str) -> (u64, u64) {
             {
                 rss_bytes = kb.saturating_mul(1024);
             }
-        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(kb) = rest
+        } else if let Some(rest) = line.strip_prefix("VmHWM:")
+            && let Some(kb) = rest
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
-            {
-                peak_bytes = kb.saturating_mul(1024);
-            }
+        {
+            peak_bytes = kb.saturating_mul(1024);
         }
     }
     if peak_bytes < rss_bytes {
@@ -54,13 +53,13 @@ pub fn parse_proc_io_bytes(io_content: &str) -> (u64, u64) {
     let mut write_bytes = 0u64;
     for line in io_content.lines() {
         if let Some(rest) = line.strip_prefix("read_bytes:") {
-            if let Some(v) = rest.trim().parse::<u64>().ok() {
+            if let Ok(v) = rest.trim().parse::<u64>() {
                 read_bytes = v;
             }
-        } else if let Some(rest) = line.strip_prefix("write_bytes:") {
-            if let Some(v) = rest.trim().parse::<u64>().ok() {
-                write_bytes = v;
-            }
+        } else if let Some(rest) = line.strip_prefix("write_bytes:")
+            && let Ok(v) = rest.trim().parse::<u64>()
+        {
+            write_bytes = v;
         }
     }
     (read_bytes, write_bytes)
@@ -69,10 +68,10 @@ pub fn parse_proc_io_bytes(io_content: &str) -> (u64, u64) {
 /// Parse \`usage_usec\` from cgroupv2 \`cpu.stat\`.
 pub fn parse_cgroup_cpu_stat_us(content: &str) -> Option<u64> {
     for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("usage_usec") {
-            if let Some(v) = rest.trim().parse::<u64>().ok() {
-                return Some(v);
-            }
+        if let Some(rest) = line.strip_prefix("usage_usec")
+            && let Ok(v) = rest.trim().parse::<u64>()
+        {
+            return Some(v);
         }
     }
     None
@@ -83,10 +82,10 @@ pub fn parse_cgroup_cpu_stat_us(content: &str) -> Option<u64> {
 pub fn sample_process_compute(pid: u32) -> ComputeMetrics {
     let mut out = ComputeMetrics::default();
 
-    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-        if let Some(us) = parse_proc_stat_cpu_us(&stat, DEFAULT_CLK_TCK) {
-            out.cpu_usage_us = us;
-        }
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(us) = parse_proc_stat_cpu_us(&stat, DEFAULT_CLK_TCK)
+    {
+        out.cpu_usage_us = us;
     }
 
     if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
@@ -108,15 +107,15 @@ pub fn sample_process_compute(pid: u32) -> ComputeMetrics {
                 let rel = rel.trim();
                 if !rel.is_empty() && rel != "/" && rel.contains("virtax") {
                     let base = format!("/sys/fs/cgroup{rel}");
-                    if let Ok(cpu_stat) = fs::read_to_string(format!("{base}/cpu.stat")) {
-                        if let Some(us) = parse_cgroup_cpu_stat_us(&cpu_stat) {
-                            out.cpu_usage_us = out.cpu_usage_us.max(us);
-                        }
+                    if let Ok(cpu_stat) = fs::read_to_string(format!("{base}/cpu.stat"))
+                        && let Some(us) = parse_cgroup_cpu_stat_us(&cpu_stat)
+                    {
+                        out.cpu_usage_us = out.cpu_usage_us.max(us);
                     }
-                    if let Ok(mem_peak) = fs::read_to_string(format!("{base}/memory.peak")) {
-                        if let Ok(v) = mem_peak.trim().parse::<u64>() {
-                            out.mem_peak_bytes = out.mem_peak_bytes.max(v);
-                        }
+                    if let Ok(mem_peak) = fs::read_to_string(format!("{base}/memory.peak"))
+                        && let Ok(v) = mem_peak.trim().parse::<u64>()
+                    {
+                        out.mem_peak_bytes = out.mem_peak_bytes.max(v);
                     }
                 }
             }

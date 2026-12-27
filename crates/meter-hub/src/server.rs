@@ -52,10 +52,10 @@ fn parse_query_params(raw_query: &str) -> BTreeMap<String, String> {
         if pair.is_empty() {
             continue;
         }
-        if let Some((k, v)) = pair.split_once('=') {
-            if !k.is_empty() {
-                map.insert(k.to_owned(), v.to_owned());
-            }
+        if let Some((k, v)) = pair.split_once('=')
+            && !k.is_empty()
+        {
+            map.insert(k.to_owned(), v.to_owned());
         }
     }
     map

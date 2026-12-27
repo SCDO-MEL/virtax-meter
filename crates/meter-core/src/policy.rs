@@ -147,13 +147,13 @@ impl EgressPolicy {
                 });
             }
         }
-        if let Some(bps) = observed_bps {
-            if bps > self.exfil_bytes_per_sec_limit {
-                flags.push(AnomalyFlag::ExfilBurst {
-                    bytes_per_sec: bps,
-                    limit: self.exfil_bytes_per_sec_limit,
-                });
-            }
+        if let Some(bps) = observed_bps
+            && bps > self.exfil_bytes_per_sec_limit
+        {
+            flags.push(AnomalyFlag::ExfilBurst {
+                bytes_per_sec: bps,
+                limit: self.exfil_bytes_per_sec_limit,
+            });
         }
         flags
     }

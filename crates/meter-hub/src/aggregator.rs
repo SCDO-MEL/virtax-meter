@@ -214,10 +214,11 @@ impl FleetAggregator {
 
         let mut vm_map = BTreeMap::new();
         for vm in payload.vms {
-            if let (Some(pt), Some(parent)) = (&vm.parent_point_id, &vm.parent_machine_id) {
-                if !pt.is_empty() && !parent.is_empty() {
-                    self.point_parents.insert(pt.clone(), parent.clone());
-                }
+            if let (Some(pt), Some(parent)) = (&vm.parent_point_id, &vm.parent_machine_id)
+                && !pt.is_empty()
+                && !parent.is_empty()
+            {
+                self.point_parents.insert(pt.clone(), parent.clone());
             }
             vm_map.insert(vm.machine_id.clone(), vm);
         }
@@ -258,15 +259,16 @@ impl FleetAggregator {
                 "audit rollback detected: reported seq {} < hub checkpoint max_seq {}",
                 head.seq, rec.max_audit_seq
             ));
-        } else if let Some(prev_hash) = rec.audit_checkpoints.get(&head.seq) {
-            if !head.chain_hash.is_empty() && prev_hash != &head.chain_hash {
-                rec.audit_anomaly = Some(format!(
-                    "audit hash divergence at seq {}: reported {} != checkpoint {}",
-                    head.seq,
-                    short_hash(&head.chain_hash),
-                    short_hash(prev_hash)
-                ));
-            }
+        } else if let Some(prev_hash) = rec.audit_checkpoints.get(&head.seq)
+            && !head.chain_hash.is_empty()
+            && prev_hash != &head.chain_hash
+        {
+            rec.audit_anomaly = Some(format!(
+                "audit hash divergence at seq {}: reported {} != checkpoint {}",
+                head.seq,
+                short_hash(&head.chain_hash),
+                short_hash(prev_hash)
+            ));
         }
         if head.seq >= rec.max_audit_seq {
             rec.max_audit_seq = head.seq;
@@ -425,27 +427,26 @@ impl FleetAggregator {
             }
 
             let mut reason = None;
-            if let Some(lim) = max_tx {
-                if *cur_tx >= lim {
-                    reason = Some(format!(
-                        "egress_bytes {} >= limit {} across nodes [{}]",
-                        cur_tx,
-                        lim,
-                        nodes_seen.join(",")
-                    ));
-                }
+            if let Some(lim) = max_tx
+                && *cur_tx >= lim
+            {
+                reason = Some(format!(
+                    "egress_bytes {} >= limit {} across nodes [{}]",
+                    cur_tx,
+                    lim,
+                    nodes_seen.join(",")
+                ));
             }
-            if reason.is_none() {
-                if let Some(lim) = max_cost {
-                    if *cur_cost >= lim {
-                        reason = Some(format!(
-                            "cost_usd {:.6} >= limit {:.6} across nodes [{}]",
-                            cur_cost,
-                            lim,
-                            nodes_seen.join(",")
-                        ));
-                    }
-                }
+            if reason.is_none()
+                && let Some(lim) = max_cost
+                && *cur_cost >= lim
+            {
+                reason = Some(format!(
+                    "cost_usd {:.6} >= limit {:.6} across nodes [{}]",
+                    cur_cost,
+                    lim,
+                    nodes_seen.join(",")
+                ));
             }
 
             let Some(reason_str) = reason else {
@@ -523,10 +524,10 @@ impl FleetAggregator {
 
     /// Mark a worker's policy_epoch as synced after an immediate push ACK succeeds.
     pub fn mark_node_policy_epoch(&mut self, node_id: &str, epoch: u64) {
-        if let Some(n) = self.nodes.get_mut(node_id) {
-            if epoch > n.policy_epoch {
-                n.policy_epoch = epoch;
-            }
+        if let Some(n) = self.nodes.get_mut(node_id)
+            && epoch > n.policy_epoch
+        {
+            n.policy_epoch = epoch;
         }
     }
 
@@ -542,11 +543,12 @@ impl FleetAggregator {
                 self.desired_policy.blocked_cidrs.push(trimmed);
             }
         }
-        if let Some(p) = port {
-            if p > 0 && !self.desired_policy.blocked_ports.contains(&p) {
-                self.desired_policy.blocked_ports.push(p);
-                self.desired_policy.blocked_ports.sort_unstable();
-            }
+        if let Some(p) = port
+            && p > 0
+            && !self.desired_policy.blocked_ports.contains(&p)
+        {
+            self.desired_policy.blocked_ports.push(p);
+            self.desired_policy.blocked_ports.sort_unstable();
         }
         if let Some(m) = mode {
             let m_low = m.trim().to_ascii_lowercase();
@@ -685,10 +687,10 @@ impl FleetAggregator {
                 }
                 cur = p.clone();
             }
-            if cur == *mid {
-                if let Some(rr) = reported_root.get(mid) {
-                    cur = rr.clone();
-                }
+            if cur == *mid
+                && let Some(rr) = reported_root.get(mid)
+            {
+                cur = rr.clone();
             }
             root_of.insert(mid.clone(), cur);
         }
@@ -951,16 +953,17 @@ impl FleetAggregator {
                         "silent truncation/rollback: worker reports {} records < hub checkpoint max_seq {}",
                         records, rec.max_audit_seq
                     ));
-                } else if let Some(expected_hash) = rec.audit_checkpoints.get(&records) {
-                    if !head.is_empty() && expected_hash != &head {
-                        tamper_detected = true;
-                        err = Some(format!(
-                            "checkpoint mismatch at seq {}: worker head {} != hub checkpoint {}",
-                            records,
-                            short_hash(&head),
-                            short_hash(expected_hash)
-                        ));
-                    }
+                } else if let Some(expected_hash) = rec.audit_checkpoints.get(&records)
+                    && !head.is_empty()
+                    && expected_hash != &head
+                {
+                    tamper_detected = true;
+                    err = Some(format!(
+                        "checkpoint mismatch at seq {}: worker head {} != hub checkpoint {}",
+                        records,
+                        short_hash(&head),
+                        short_hash(expected_hash)
+                    ));
                 }
                 if err.is_none() && rec.audit_anomaly.is_some() {
                     err = rec.audit_anomaly.clone();
@@ -1148,6 +1151,7 @@ mod tests {
     use super::*;
     use meter_core::model::ComputeMetrics;
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_vm(
         id: &str,
         name: &str,

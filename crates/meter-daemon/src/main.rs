@@ -82,10 +82,10 @@ fn find_vmm_pid_for_tap(tap_name: &str) -> Option<u32> {
         for fd in fds.flatten() {
             if let Ok(text) = fs::read_to_string(fd.path()) {
                 for line in text.lines() {
-                    if let Some(rest) = line.strip_prefix("iff:") {
-                        if rest.trim() == tap_name {
-                            return Some(pid);
-                        }
+                    if let Some(rest) = line.strip_prefix("iff:")
+                        && rest.trim() == tap_name
+                    {
+                        return Some(pid);
                     }
                 }
             }
@@ -252,14 +252,13 @@ fn append_chained_audit(st: &mut DaemonState, rec: &EgressAuditRecord) -> Value 
         }
         Err(e) => eprintln!("[virtax-meter] audit chain seal failed: {e}"),
     }
-    if let Ok(line) = serde_json::to_string(&value) {
-        if let Ok(mut f) = OpenOptions::new()
+    if let Ok(line) = serde_json::to_string(&value)
+        && let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&st.audit_log_path)
-        {
-            let _ = writeln!(f, "{line}");
-        }
+    {
+        let _ = writeln!(f, "{line}");
     }
     value
 }
@@ -411,10 +410,10 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpReq> {
     let path = match raw_path.split_once('?') {
         Some((p, q)) => {
             for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if !k.is_empty() {
-                        query.insert(k.to_owned(), v.to_owned());
-                    }
+                if let Some((k, v)) = pair.split_once('=')
+                    && !k.is_empty()
+                {
+                    query.insert(k.to_owned(), v.to_owned());
                 }
             }
             p.to_owned()
@@ -775,13 +774,13 @@ fn handle_http_client(
                         }
                     }
                     if err_msg.is_none() {
-                        if let Some(p) = port {
-                            if st.policy.add_denied_port(p) {
-                                let _ = bpf.add_deny_port(p);
-                                eprintln!(
-                                    "[virtax-meter] federated block port {p} applied to kernel map"
-                                );
-                            }
+                        if let Some(p) = port
+                            && st.policy.add_denied_port(p)
+                        {
+                            let _ = bpf.add_deny_port(p);
+                            eprintln!(
+                                "[virtax-meter] federated block port {p} applied to kernel map"
+                            );
                         }
                         if let Some(mode) = mode_opt {
                             let updated = st.ledger.set_all_policy_mode(mode);
@@ -793,10 +792,10 @@ fn handle_http_client(
                                 }
                             }
                         }
-                        if let Some(ep) = epoch_opt {
-                            if ep > st.policy_epoch {
-                                st.policy_epoch = ep;
-                            }
+                        if let Some(ep) = epoch_opt
+                            && ep > st.policy_epoch
+                        {
+                            st.policy_epoch = ep;
                         }
                     }
                     match err_msg {
@@ -830,22 +829,22 @@ fn handle_http_client(
                         .and_then(|p| u16::try_from(p).ok());
                     let epoch_opt = v.get("policy_epoch").and_then(|x| x.as_u64());
                     let mut st = state.lock().unwrap();
-                    if let Some(c) = cidr {
-                        if let Ok((label, key)) = st.policy.remove_denied_cidr(&c) {
-                            let _ = bpf.del_deny_cidr(key);
-                            eprintln!("[virtax-meter] federated unblock CIDR {label}");
-                        }
+                    if let Some(c) = cidr
+                        && let Ok((label, key)) = st.policy.remove_denied_cidr(&c)
+                    {
+                        let _ = bpf.del_deny_cidr(key);
+                        eprintln!("[virtax-meter] federated unblock CIDR {label}");
                     }
-                    if let Some(p) = port {
-                        if st.policy.remove_denied_port(p) {
-                            let _ = bpf.del_deny_port(p);
-                            eprintln!("[virtax-meter] federated unblock port {p}");
-                        }
+                    if let Some(p) = port
+                        && st.policy.remove_denied_port(p)
+                    {
+                        let _ = bpf.del_deny_port(p);
+                        eprintln!("[virtax-meter] federated unblock port {p}");
                     }
-                    if let Some(ep) = epoch_opt {
-                        if ep > st.policy_epoch {
-                            st.policy_epoch = ep;
-                        }
+                    if let Some(ep) = epoch_opt
+                        && ep > st.policy_epoch
+                    {
+                        st.policy_epoch = ep;
                     }
                     (
                         "200 OK",
@@ -878,10 +877,10 @@ fn handle_http_client(
                     match rate {
                         Some(rate) => {
                             let mut st = state.lock().unwrap();
-                            if let Some(ep) = epoch_opt {
-                                if ep > st.policy_epoch {
-                                    st.policy_epoch = ep;
-                                }
+                            if let Some(ep) = epoch_opt
+                                && ep > st.policy_epoch
+                            {
+                                st.policy_epoch = ep;
                             }
                             if mid == "*" || mid.is_empty() {
                                 let updated =
@@ -954,10 +953,10 @@ fn handle_http_client(
                         .to_owned();
                     let epoch_opt = v.get("policy_epoch").and_then(|x| x.as_u64());
                     let mut st = state.lock().unwrap();
-                    if let Some(ep) = epoch_opt {
-                        if ep > st.policy_epoch {
-                            st.policy_epoch = ep;
-                        }
+                    if let Some(ep) = epoch_opt
+                        && ep > st.policy_epoch
+                    {
+                        st.policy_epoch = ep;
                     }
                     if mid == "*" || mid.is_empty() {
                         let updated = st.ledger.set_all_rate_limit(RateLimit::default());
@@ -1196,12 +1195,11 @@ fn reconcile_once(
                     .and_then(|l| l.get("worker"))
                     .and_then(|v| v.as_str())
             });
-        if let Some(wf) = worker_filter {
-            if let Some(aw) = assigned_worker {
-                if aw != wf {
-                    continue;
-                }
-            }
+        if let Some(wf) = worker_filter
+            && let Some(aw) = assigned_worker
+            && aw != wf
+        {
+            continue;
         }
 
         let tap_name = virtax_tap_name(tap_prefix, mid, &net_name);
@@ -1257,7 +1255,7 @@ fn reconcile_once(
             match (prev_phase.as_deref(), phase.as_str()) {
                 (Some("running"), "hibernated") | (Some("hibernating"), "hibernated") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
-                        detach_machine_tap(&bpf, old_ifx);
+                        detach_machine_tap(bpf, old_ifx);
                     }
                     let _ = st.ledger.on_hibernate(mid, None, ts);
                     eprintln!("[virtax-meter] machine {mid} HIBERNATED -> sealed epoch");
@@ -1270,7 +1268,7 @@ fn reconcile_once(
                 }
                 (Some("running"), "stopped") => {
                     if let Some(old_ifx) = st.attached_ifindexes.remove(mid) {
-                        detach_machine_tap(&bpf, old_ifx);
+                        detach_machine_tap(bpf, old_ifx);
                     }
                     let _ = st.ledger.on_stop(mid, None, ts);
                     eprintln!("[virtax-meter] machine {mid} STOPPED -> sealed epoch");
@@ -1281,63 +1279,63 @@ fn reconcile_once(
         st.machine_phases.insert(mid.to_owned(), phase.clone());
 
         // Attach TCX eBPF to running machine's tap if not attached yet (or if ifindex changed on wake)
-        if phase == "running" {
-            if let Some(ifx) = ifindex {
-                let already = st.attached_ifindexes.get(mid).copied();
-                if already != Some(ifx) {
-                    if let Some(old) = already {
-                        detach_machine_tap(&bpf, old);
+        if phase == "running"
+            && let Some(ifx) = ifindex
+        {
+            let already = st.attached_ifindexes.get(mid).copied();
+            if already != Some(ifx) {
+                if let Some(old) = already {
+                    detach_machine_tap(bpf, old);
+                }
+                match bpf.attach_tap(ifx) {
+                    Ok(()) => {
+                        apply_machine_kernel_policy(bpf, &st, mid, ifx);
+                        let mode = st.ledger.policy_mode(mid);
+                        let rl = st.ledger.rate_limit(mid);
+                        st.attached_ifindexes.insert(mid.to_owned(), ifx);
+                        eprintln!(
+                            "[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid} [mode={} rate_limit={} B/s burst={} B]",
+                            mode.as_str(),
+                            rl.rate_bytes_per_sec,
+                            rl.burst_bytes
+                        );
                     }
-                    match bpf.attach_tap(ifx) {
-                        Ok(()) => {
-                            apply_machine_kernel_policy(&bpf, &st, mid, ifx);
-                            let mode = st.ledger.policy_mode(mid);
-                            let rl = st.ledger.rate_limit(mid);
-                            st.attached_ifindexes.insert(mid.to_owned(), ifx);
-                            eprintln!(
-                                "[virtax-meter] attached TCX ingress(first)+egress to {tap_name}(ifindex={ifx}) for {mid} [mode={} rate_limit={} B/s burst={} B]",
-                                mode.as_str(),
-                                rl.rate_bytes_per_sec,
-                                rl.burst_bytes
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("[virtax-meter] failed attaching to {tap_name}({ifx}): {e}");
-                        }
+                    Err(e) => {
+                        eprintln!("[virtax-meter] failed attaching to {tap_name}({ifx}): {e}");
                     }
                 }
-
-                // Sample live eBPF tap + KVM vCPU counters
-                let tc = bpf.read_tap(ifx).unwrap_or_default();
-                let vmm_pid =
-                    vmm_pid.or_else(|| st.ledger.machine_identity(mid).and_then(|i| i.vmm_pid));
-                let kc = vmm_pid.and_then(|p| bpf.read_kvm(p)).unwrap_or_default();
-                if let Some(p) = vmm_pid {
-                    let reasons = bpf.read_kvm_exits(p);
-                    if !reasons.is_empty() {
-                        let _ = st.ledger.set_kvm_exit_reasons(mid, &reasons);
-                    }
-                    let compute = sample_process_compute(p);
-                    st.machine_compute.insert(mid.to_owned(), compute);
-                }
-                let _ = st.ledger.record_sample(
-                    mid,
-                    RawSample {
-                        ifindex: ifx,
-                        tx_bytes: tc.tx_bytes,
-                        tx_packets: tc.tx_packets,
-                        rx_bytes: tc.rx_bytes,
-                        rx_packets: tc.rx_packets,
-                        tx_dropped_packets: tc.tx_dropped_packets,
-                        tx_dropped_bytes: tc.tx_dropped_bytes,
-                        tx_throttled_packets: tc.tx_throttled_packets,
-                        tx_throttled_bytes: tc.tx_throttled_bytes,
-                        vcpu_ns: kc.vcpu_run_ns,
-                        vm_exits: kc.vm_exits,
-                        sampled_at_ms: ts,
-                    },
-                );
             }
+
+            // Sample live eBPF tap + KVM vCPU counters
+            let tc = bpf.read_tap(ifx).unwrap_or_default();
+            let vmm_pid =
+                vmm_pid.or_else(|| st.ledger.machine_identity(mid).and_then(|i| i.vmm_pid));
+            let kc = vmm_pid.and_then(|p| bpf.read_kvm(p)).unwrap_or_default();
+            if let Some(p) = vmm_pid {
+                let reasons = bpf.read_kvm_exits(p);
+                if !reasons.is_empty() {
+                    let _ = st.ledger.set_kvm_exit_reasons(mid, &reasons);
+                }
+                let compute = sample_process_compute(p);
+                st.machine_compute.insert(mid.to_owned(), compute);
+            }
+            let _ = st.ledger.record_sample(
+                mid,
+                RawSample {
+                    ifindex: ifx,
+                    tx_bytes: tc.tx_bytes,
+                    tx_packets: tc.tx_packets,
+                    rx_bytes: tc.rx_bytes,
+                    rx_packets: tc.rx_packets,
+                    tx_dropped_packets: tc.tx_dropped_packets,
+                    tx_dropped_bytes: tc.tx_dropped_bytes,
+                    tx_throttled_packets: tc.tx_throttled_packets,
+                    tx_throttled_bytes: tc.tx_throttled_bytes,
+                    vcpu_ns: kc.vcpu_run_ns,
+                    vm_exits: kc.vm_exits,
+                    sampled_at_ms: ts,
+                },
+            );
         }
     }
 }
@@ -1676,21 +1674,19 @@ fn run_live_daemon(args: &[String]) {
                     let st = push_state.lock().unwrap();
                     build_ingest_payload(&st, &resolved_agent_url, &kernel_ver)
                 };
-                if let Ok(body) = serde_json::to_string(&payload) {
-                    if let Ok((200, resp_body)) = http_request_with_auth(
+                if let Ok(body) = serde_json::to_string(&payload)
+                    && let Ok((200, resp_body)) = http_request_with_auth(
                         "POST",
                         &ingest_url,
                         Some(&body),
                         push_auth.as_deref(),
                         2500,
-                    ) {
-                        if let Ok(resp) = serde_json::from_str::<IngestResponse>(&resp_body) {
-                            if let Some(dp) = resp.desired_policy {
-                                let mut st = push_state.lock().unwrap();
-                                apply_desired_policy(&push_bpf, &mut st, &dp);
-                            }
-                        }
-                    }
+                    )
+                    && let Ok(resp) = serde_json::from_str::<IngestResponse>(&resp_body)
+                    && let Some(dp) = resp.desired_policy
+                {
+                    let mut st = push_state.lock().unwrap();
+                    apply_desired_policy(&push_bpf, &mut st, &dp);
                 }
                 std::thread::sleep(Duration::from_millis(push_interval_ms));
             }
@@ -1700,7 +1696,7 @@ fn run_live_daemon(args: &[String]) {
     // Main loop: reconcile every 500ms, poll ringbuf every 100ms
     let mut tick = 0u64;
     loop {
-        if tick % 5 == 0 {
+        if tick.is_multiple_of(5) {
             reconcile_once(&vx_bin, &tap_prefix, worker_filter.as_deref(), &bpf, &state);
         }
         let _ = bpf.poll_ringbuf(100);
