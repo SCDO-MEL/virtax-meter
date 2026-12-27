@@ -393,7 +393,12 @@ impl FleetAggregator {
             .map(|f| {
                 (
                     f.lineage_root,
-                    (f.totals.tx_bytes, f.cost_usd.total_usd, f.root_name, f.nodes_seen),
+                    (
+                        f.totals.tx_bytes,
+                        f.cost_usd.total_usd,
+                        f.root_name,
+                        f.nodes_seen,
+                    ),
                 )
             })
             .collect();
@@ -407,7 +412,13 @@ impl FleetAggregator {
             };
             let (already_breached, max_tx, max_cost, action, throttle_bps) = {
                 let q = &self.quotas[&lroot];
-                (q.breached, q.max_egress_bytes, q.max_cost_usd, q.action, q.throttle_bps)
+                (
+                    q.breached,
+                    q.max_egress_bytes,
+                    q.max_cost_usd,
+                    q.action,
+                    q.throttle_bps,
+                )
             };
             if already_breached {
                 continue;
@@ -700,8 +711,10 @@ impl FleetAggregator {
         }
 
         let mut machines: BTreeMap<String, MachineAccum> = BTreeMap::new();
-        let mut lineage_node_contrib: BTreeMap<(String, String), (BTreeSet<String>, FleetCounters)> =
-            BTreeMap::new();
+        let mut lineage_node_contrib: BTreeMap<
+            (String, String),
+            (BTreeSet<String>, FleetCounters),
+        > = BTreeMap::new();
 
         for (node_id, node) in &self.nodes {
             for vm in node.vms.values() {
@@ -1004,7 +1017,11 @@ impl FleetAggregator {
         out.push_str("# HELP virtax_fleet_node_online Worker node online status (1=online, 0=stale/offline).\n");
         out.push_str("# TYPE virtax_fleet_node_online gauge\n");
         for node in self.nodes.values() {
-            let up = if node.status(now_ms) == NodeStatus::Online { 1 } else { 0 };
+            let up = if node.status(now_ms) == NodeStatus::Online {
+                1
+            } else {
+                0
+            };
             out.push_str(&format!(
                 "virtax_fleet_node_online{{node_id=\"{}\"}} {up}\n",
                 esc(&node.node_id)
@@ -1021,13 +1038,21 @@ impl FleetAggregator {
         out.push_str("# TYPE virtax_fleet_vm_dropped_pkts_total counter\n");
         out.push_str("# HELP virtax_fleet_vm_throttled_pkts_total Per-microVM kernel token-bucket throttled packets.\n");
         out.push_str("# TYPE virtax_fleet_vm_throttled_pkts_total counter\n");
-        out.push_str("# HELP virtax_fleet_vm_cpu_usage_us Per-microVM VMM host CPU usage microseconds.\n");
+        out.push_str(
+            "# HELP virtax_fleet_vm_cpu_usage_us Per-microVM VMM host CPU usage microseconds.\n",
+        );
         out.push_str("# TYPE virtax_fleet_vm_cpu_usage_us counter\n");
-        out.push_str("# HELP virtax_fleet_vm_mem_rss_bytes Per-microVM VMM resident memory bytes.\n");
+        out.push_str(
+            "# HELP virtax_fleet_vm_mem_rss_bytes Per-microVM VMM resident memory bytes.\n",
+        );
         out.push_str("# TYPE virtax_fleet_vm_mem_rss_bytes gauge\n");
-        out.push_str("# HELP virtax_fleet_vm_io_read_bytes_total Per-microVM VMM block IO read bytes.\n");
+        out.push_str(
+            "# HELP virtax_fleet_vm_io_read_bytes_total Per-microVM VMM block IO read bytes.\n",
+        );
         out.push_str("# TYPE virtax_fleet_vm_io_read_bytes_total counter\n");
-        out.push_str("# HELP virtax_fleet_vm_io_write_bytes_total Per-microVM VMM block IO write bytes.\n");
+        out.push_str(
+            "# HELP virtax_fleet_vm_io_write_bytes_total Per-microVM VMM block IO write bytes.\n",
+        );
         out.push_str("# TYPE virtax_fleet_vm_io_write_bytes_total counter\n");
 
         for (node_id, node) in &self.nodes {
@@ -1043,19 +1068,48 @@ impl FleetAggregator {
                     esc(&lroot),
                     esc(&vm.tenant),
                 );
-                out.push_str(&format!("virtax_fleet_vm_vcpu_ns_total{{{labels}}} {}\n", vm.vcpu_ns));
-                out.push_str(&format!("virtax_fleet_vm_tx_bytes_total{{{labels}}} {}\n", vm.tx_bytes));
-                out.push_str(&format!("virtax_fleet_vm_rx_bytes_total{{{labels}}} {}\n", vm.rx_bytes));
-                out.push_str(&format!("virtax_fleet_vm_dropped_pkts_total{{{labels}}} {}\n", vm.dropped_pkts));
-                out.push_str(&format!("virtax_fleet_vm_throttled_pkts_total{{{labels}}} {}\n", vm.throttled_pkts));
-                out.push_str(&format!("virtax_fleet_vm_cpu_usage_us{{{labels}}} {}\n", vm.compute.cpu_usage_us));
-                out.push_str(&format!("virtax_fleet_vm_mem_rss_bytes{{{labels}}} {}\n", vm.compute.mem_rss_bytes));
-                out.push_str(&format!("virtax_fleet_vm_io_read_bytes_total{{{labels}}} {}\n", vm.compute.io_read_bytes));
-                out.push_str(&format!("virtax_fleet_vm_io_write_bytes_total{{{labels}}} {}\n", vm.compute.io_write_bytes));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_vcpu_ns_total{{{labels}}} {}\n",
+                    vm.vcpu_ns
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_tx_bytes_total{{{labels}}} {}\n",
+                    vm.tx_bytes
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_rx_bytes_total{{{labels}}} {}\n",
+                    vm.rx_bytes
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_dropped_pkts_total{{{labels}}} {}\n",
+                    vm.dropped_pkts
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_throttled_pkts_total{{{labels}}} {}\n",
+                    vm.throttled_pkts
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_cpu_usage_us{{{labels}}} {}\n",
+                    vm.compute.cpu_usage_us
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_mem_rss_bytes{{{labels}}} {}\n",
+                    vm.compute.mem_rss_bytes
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_io_read_bytes_total{{{labels}}} {}\n",
+                    vm.compute.io_read_bytes
+                ));
+                out.push_str(&format!(
+                    "virtax_fleet_vm_io_write_bytes_total{{{labels}}} {}\n",
+                    vm.compute.io_write_bytes
+                ));
             }
         }
 
-        out.push_str("# HELP virtax_fleet_lineage_cost_usd_total Unified cross-host lineage cost in USD.\n");
+        out.push_str(
+            "# HELP virtax_fleet_lineage_cost_usd_total Unified cross-host lineage cost in USD.\n",
+        );
         out.push_str("# TYPE virtax_fleet_lineage_cost_usd_total gauge\n");
         for lin in &bill.by_lineage {
             out.push_str(&format!(
@@ -1140,7 +1194,17 @@ mod tests {
         let mut pts = BTreeMap::new();
         pts.insert("pt_alpha".to_owned(), "mch_parent".to_owned());
 
-        let mut p_vm = sample_vm("mch_parent", "parent", "acme", None, None, 1_000_000, 10_000, 2, 1);
+        let mut p_vm = sample_vm(
+            "mch_parent",
+            "parent",
+            "acme",
+            None,
+            None,
+            1_000_000,
+            10_000,
+            2,
+            1,
+        );
         p_vm.compute = ComputeMetrics {
             cpu_usage_us: 2_000_000,
             mem_rss_bytes: 64 * 1024 * 1024,
@@ -1148,7 +1212,17 @@ mod tests {
             io_read_bytes: 4096,
             io_write_bytes: 8192,
         };
-        let mut c_vm = sample_vm("mch_child", "child", "acme", None, Some("pt_alpha"), 2_000_000, 20_000, 3, 2);
+        let mut c_vm = sample_vm(
+            "mch_child",
+            "child",
+            "acme",
+            None,
+            Some("pt_alpha"),
+            2_000_000,
+            20_000,
+            3,
+            2,
+        );
         c_vm.compute = ComputeMetrics {
             cpu_usage_us: 3_000_000,
             mem_rss_bytes: 32 * 1024 * 1024,
@@ -1199,7 +1273,9 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
                 agent_url: "http://10.0.0.1:9109".to_owned(),
-                vms: vec![sample_vm("mch_mig", "mig", "acme", None, None, 100, 500, 0, 0)],
+                vms: vec![sample_vm(
+                    "mch_mig", "mig", "acme", None, None, 100, 500, 0, 0,
+                )],
                 ..Default::default()
             },
             1_000,
@@ -1208,7 +1284,9 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "worker-1".to_owned(),
                 agent_url: "http://10.0.0.2:9109".to_owned(),
-                vms: vec![sample_vm("mch_mig", "mig", "acme", None, None, 200, 700, 1, 0)],
+                vms: vec![sample_vm(
+                    "mch_mig", "mig", "acme", None, None, 200, 700, 1, 0,
+                )],
                 ..Default::default()
             },
             1_100,
@@ -1222,7 +1300,11 @@ mod tests {
     #[test]
     fn federated_policy_epoch_auto_reconciles_reconnecting_worker() {
         let mut agg = FleetAggregator::new();
-        let pol = agg.add_block_rule(Some("1.1.1.1/32".to_owned()), Some(4444), Some("enforce".to_owned()));
+        let pol = agg.add_block_rule(
+            Some("1.1.1.1/32".to_owned()),
+            Some(4444),
+            Some("enforce".to_owned()),
+        );
         assert_eq!(pol.policy_epoch, 1);
 
         let resp = agg.ingest(
@@ -1235,7 +1317,9 @@ mod tests {
             2_000,
         );
         assert_eq!(resp.policy_epoch, 1);
-        let dp = resp.desired_policy.expect("lagging worker must receive desired_policy");
+        let dp = resp
+            .desired_policy
+            .expect("lagging worker must receive desired_policy");
         assert_eq!(dp.blocked_cidrs, vec!["1.1.1.1/32"]);
         assert_eq!(dp.blocked_ports, vec![4444]);
     }
@@ -1247,7 +1331,10 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "worker-0".to_owned(),
                 agent_url: "http://10.0.0.1:9109".to_owned(),
-                audit_head: AuditHead { seq: 5, chain_hash: "aaaa".repeat(16) },
+                audit_head: AuditHead {
+                    seq: 5,
+                    chain_hash: "aaaa".repeat(16),
+                },
                 ..Default::default()
             },
             1_000,
@@ -1283,7 +1370,9 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "node-a".to_owned(),
                 agent_url: "http://10.0.0.1:9109".to_owned(),
-                vms: vec![sample_vm("mch_root", "root", "acme", None, None, 1000, 60_000, 0, 0)],
+                vms: vec![sample_vm(
+                    "mch_root", "root", "acme", None, None, 1000, 60_000, 0, 0,
+                )],
                 points: pts,
                 ..Default::default()
             },
@@ -1295,7 +1384,17 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "node-b".to_owned(),
                 agent_url: "http://10.0.0.2:9109".to_owned(),
-                vms: vec![sample_vm("mch_fork", "fork", "acme", None, Some("pt_1"), 1000, 50_000, 0, 0)],
+                vms: vec![sample_vm(
+                    "mch_fork",
+                    "fork",
+                    "acme",
+                    None,
+                    Some("pt_1"),
+                    1000,
+                    50_000,
+                    0,
+                    0,
+                )],
                 ..Default::default()
             },
             2_500,
@@ -1335,14 +1434,23 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "node-a".to_owned(),
                 agent_url: "http://10.0.0.1:9109".to_owned(),
-                vms: vec![sample_vm("mch_t", "t", "acme", None, None, 1000, 60_000, 0, 0)],
+                vms: vec![sample_vm(
+                    "mch_t", "t", "acme", None, None, 1000, 60_000, 0, 0,
+                )],
                 ..Default::default()
             },
             2_000,
         );
         assert_eq!(breaches.len(), 1);
         assert_eq!(breaches[0].action, QuotaAction::Throttle);
-        assert_eq!(agg.policy().rate_limits.get("*").unwrap().rate_bytes_per_sec, 2048);
+        assert_eq!(
+            agg.policy()
+                .rate_limits
+                .get("*")
+                .unwrap()
+                .rate_bytes_per_sec,
+            2048
+        );
     }
 
     #[test]
@@ -1379,7 +1487,11 @@ mod tests {
             1_500,
         );
         assert_eq!(agg.flows(None, None, None).len(), 2);
-        assert_eq!(agg.flows(Some("node-a"), Some("mch_1"), Some("DROP_CIDR")).len(), 1);
+        assert_eq!(
+            agg.flows(Some("node-a"), Some("mch_1"), Some("DROP_CIDR"))
+                .len(),
+            1
+        );
         assert_eq!(agg.flows(None, None, Some("ALLOW_SYN")).len(), 1);
     }
     #[test]
@@ -1425,7 +1537,17 @@ mod tests {
             WorkerIngestPayload {
                 node_id: "node-a".to_owned(),
                 agent_url: "http://10.0.0.1:9109".to_owned(),
-                vms: vec![sample_vm("mch_cost", "costly", "acme", None, None, 0, 1_000_000_000, 0, 0)],
+                vms: vec![sample_vm(
+                    "mch_cost",
+                    "costly",
+                    "acme",
+                    None,
+                    None,
+                    0,
+                    1_000_000_000,
+                    0,
+                    0,
+                )],
                 ..Default::default()
             },
             2_000,
@@ -1438,7 +1560,9 @@ mod tests {
     #[test]
     fn prometheus_metrics_include_v050_compute_cost_and_quota_gauges() {
         let mut agg = FleetAggregator::new();
-        let mut vm = sample_vm("mch_p", "prom", "acme", None, None, 1_000_000, 500_000, 1, 2);
+        let mut vm = sample_vm(
+            "mch_p", "prom", "acme", None, None, 1_000_000, 500_000, 1, 2,
+        );
         vm.compute = ComputeMetrics {
             cpu_usage_us: 250_000,
             mem_rss_bytes: 16 * 1024 * 1024,
@@ -1470,6 +1594,8 @@ mod tests {
         assert!(prom.contains("virtax_fleet_vm_io_read_bytes_total{"));
         assert!(prom.contains("virtax_fleet_vm_io_write_bytes_total{"));
         assert!(prom.contains("virtax_fleet_lineage_cost_usd_total{"));
-        assert!(prom.contains("virtax_fleet_quota_breached{lineage_root=\"mch_p\",action=\"quarantine\"} 0"));
+        assert!(prom.contains(
+            "virtax_fleet_quota_breached{lineage_root=\"mch_p\",action=\"quarantine\"} 0"
+        ));
     }
 }

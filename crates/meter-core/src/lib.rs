@@ -36,7 +36,11 @@ mod tests {
     fn fork_three_clones_and_sleep_wake_zero_double_counting() {
         let mut ledger = LineageLedger::new();
 
-        ledger.on_boot(mk_identity("m_base", "base", "acme", 10), 1_000, Some("g-base".into()));
+        ledger.on_boot(
+            mk_identity("m_base", "base", "acme", 10),
+            1_000,
+            Some("g-base".into()),
+        );
         ledger
             .record_sample(
                 "m_base",
@@ -156,7 +160,9 @@ mod tests {
         ledger.on_boot(mk_identity("m_sec", "sec-vm", "acme", 42), 1_000, None);
         assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Audit);
 
-        let ifx = ledger.set_policy_mode("m_sec", PolicyMode::Enforce).unwrap();
+        let ifx = ledger
+            .set_policy_mode("m_sec", PolicyMode::Enforce)
+            .unwrap();
         assert_eq!(ifx, Some(42));
         assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Enforce);
 
@@ -176,7 +182,9 @@ mod tests {
             .unwrap();
 
         ledger.on_hibernate("m_sec", None, 3_000).unwrap();
-        ledger.on_after_wake("m_sec", Some(77), None, 4_000).unwrap();
+        ledger
+            .on_after_wake("m_sec", Some(77), None, 4_000)
+            .unwrap();
         assert_eq!(ledger.policy_mode("m_sec"), PolicyMode::Enforce);
 
         ledger
@@ -199,8 +207,12 @@ mod tests {
         assert_eq!(totals.tx_dropped_bytes, 370);
 
         let prom = render_prometheus(&ledger);
-        assert!(prom.contains("virtax_meter_tx_dropped_packets_total{machine_id=\"m_sec\",parent_id=\"none\"} 5"));
-        assert!(prom.contains("virtax_meter_tx_dropped_bytes_total{machine_id=\"m_sec\",parent_id=\"none\"} 370"));
+        assert!(prom.contains(
+            "virtax_meter_tx_dropped_packets_total{machine_id=\"m_sec\",parent_id=\"none\"} 5"
+        ));
+        assert!(prom.contains(
+            "virtax_meter_tx_dropped_bytes_total{machine_id=\"m_sec\",parent_id=\"none\"} 370"
+        ));
         assert!(prom.contains("virtax_meter_policy_enforce{machine_id=\"m_sec\"} 1"));
 
         let mut pol = EgressPolicy::default();
@@ -213,22 +225,27 @@ mod tests {
         assert!(pol.remove_denied_port(2375));
         let (rm_label, _) = pol.remove_denied_cidr("10.99.88.0/24").unwrap();
         assert_eq!(rm_label, "10.99.88.0/24");
-        assert!(!pol.denied_cidr_labels().contains(&"10.99.88.0/24".to_owned()));
+        assert!(
+            !pol.denied_cidr_labels()
+                .contains(&"10.99.88.0/24".to_owned())
+        );
     }
 
     #[test]
     fn parse_dns_and_tls_sni_and_evaluate_policy() {
         let dns_pkt: &[u8] = &[
-            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            3, b'a', b'p', b'i', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
-            0x00, 0x01, 0x00, 0x01,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 3, b'a', b'p',
+            b'i', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01,
+            0x00, 0x01,
         ];
         assert_eq!(parse_dns_qname(dns_pkt).as_deref(), Some("api.example.com"));
 
         let host = b"virtax.dev";
         let sni_ext_len = (5 + host.len()) as u16;
         let ext_total_len = 4 + sni_ext_len;
-        let mut tls = vec![0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+        let mut tls = vec![
+            0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03,
+        ];
         tls.extend_from_slice(&[0u8; 32]);
         tls.push(0);
         tls.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
@@ -250,9 +267,21 @@ mod tests {
             None,
             None,
         );
-        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::DeniedCidr { .. })));
-        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::UnexpectedPort { port: 22 })));
-        assert!(flags.iter().any(|f| matches!(f, AnomalyFlag::SuspiciousDomain { .. })));
+        assert!(
+            flags
+                .iter()
+                .any(|f| matches!(f, AnomalyFlag::DeniedCidr { .. }))
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|f| matches!(f, AnomalyFlag::UnexpectedPort { port: 22 }))
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|f| matches!(f, AnomalyFlag::SuspiciousDomain { .. }))
+        );
     }
 
     #[test]
@@ -266,37 +295,79 @@ mod tests {
             .set_rate_limit("m_base", RateLimit::new(256 * 1024, 0))
             .unwrap();
         assert_eq!(ifx, Some(10));
-        assert_eq!(ledger.rate_limit("m_base"), RateLimit { rate_bytes_per_sec: 256 * 1024, burst_bytes: 256 * 1024 });
-        assert!(ledger.set_rate_limit("missing", RateLimit::new(1, 1)).is_err());
+        assert_eq!(
+            ledger.rate_limit("m_base"),
+            RateLimit {
+                rate_bytes_per_sec: 256 * 1024,
+                burst_bytes: 256 * 1024
+            }
+        );
+        assert!(
+            ledger
+                .set_rate_limit("missing", RateLimit::new(1, 1))
+                .is_err()
+        );
 
-        ledger.on_before_capture("m_base", "pt_rl".into(), None, 2_000).unwrap();
         ledger
-            .on_after_start_from_point(mk_identity("m_clone", "clone", "acme", 20), "pt_rl", "g-clone".into(), 3_000)
+            .on_before_capture("m_base", "pt_rl".into(), None, 2_000)
+            .unwrap();
+        ledger
+            .on_after_start_from_point(
+                mk_identity("m_clone", "clone", "acme", 20),
+                "pt_rl",
+                "g-clone".into(),
+                3_000,
+            )
             .unwrap();
         // Point clone inherits the parent's token bucket.
         assert_eq!(ledger.rate_limit("m_clone").rate_bytes_per_sec, 256 * 1024);
 
         // Changing the clone does not affect the parent.
-        ledger.set_rate_limit("m_clone", RateLimit::new(64 * 1024, 128 * 1024)).unwrap();
+        ledger
+            .set_rate_limit("m_clone", RateLimit::new(64 * 1024, 128 * 1024))
+            .unwrap();
         assert_eq!(ledger.rate_limit("m_base").rate_bytes_per_sec, 256 * 1024);
         assert_eq!(ledger.rate_limit("m_clone").burst_bytes, 128 * 1024);
 
         // Hibernate drops the tap; wake rebinds a new ifindex and keeps the limit.
         ledger.on_hibernate("m_clone", None, 4_000).unwrap();
-        assert_eq!(ledger.machine_identity("m_clone").unwrap().tap_ifindex, None);
+        assert_eq!(
+            ledger.machine_identity("m_clone").unwrap().tap_ifindex,
+            None
+        );
         assert_eq!(ledger.rate_limit("m_clone").rate_bytes_per_sec, 64 * 1024);
-        ledger.on_after_wake("m_clone", Some(28), None, 5_000).unwrap();
-        assert_eq!(ledger.machine_identity("m_clone").unwrap().tap_ifindex, Some(28));
-        assert_eq!(ledger.rate_limit("m_clone"), RateLimit { rate_bytes_per_sec: 64 * 1024, burst_bytes: 128 * 1024 });
+        ledger
+            .on_after_wake("m_clone", Some(28), None, 5_000)
+            .unwrap();
+        assert_eq!(
+            ledger.machine_identity("m_clone").unwrap().tap_ifindex,
+            Some(28)
+        );
+        assert_eq!(
+            ledger.rate_limit("m_clone"),
+            RateLimit {
+                rate_bytes_per_sec: 64 * 1024,
+                burst_bytes: 128 * 1024
+            }
+        );
 
         // Clearing (rate 0) removes the limit.
-        ledger.set_rate_limit("m_clone", RateLimit::default()).unwrap();
+        ledger
+            .set_rate_limit("m_clone", RateLimit::default())
+            .unwrap();
         assert!(!ledger.rate_limit("m_clone").is_limited());
 
         // A clone forked after clearing inherits "unlimited".
-        ledger.on_before_capture("m_clone", "pt_rl2".into(), None, 6_000).unwrap();
         ledger
-            .on_after_start_from_point(mk_identity("m_clone2", "clone2", "acme", 30), "pt_rl2", "g-clone2".into(), 7_000)
+            .on_before_capture("m_clone", "pt_rl2".into(), None, 6_000)
+            .unwrap();
+        ledger
+            .on_after_start_from_point(
+                mk_identity("m_clone2", "clone2", "acme", 30),
+                "pt_rl2",
+                "g-clone2".into(),
+                7_000,
+            )
             .unwrap();
         assert!(!ledger.rate_limit("m_clone2").is_limited());
     }
@@ -306,16 +377,43 @@ mod tests {
         let mut ledger = LineageLedger::new();
         ledger.on_boot(mk_identity("m_rl", "rl", "acme", 10), 1_000, None);
         ledger
-            .record_sample("m_rl", RawSample { ifindex: 10, tx_throttled_packets: 5, tx_throttled_bytes: 500, sampled_at_ms: 2_000, ..Default::default() })
+            .record_sample(
+                "m_rl",
+                RawSample {
+                    ifindex: 10,
+                    tx_throttled_packets: 5,
+                    tx_throttled_bytes: 500,
+                    sampled_at_ms: 2_000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         ledger
-            .record_sample("m_rl", RawSample { ifindex: 10, tx_throttled_packets: 8, tx_throttled_bytes: 800, sampled_at_ms: 3_000, ..Default::default() })
+            .record_sample(
+                "m_rl",
+                RawSample {
+                    ifindex: 10,
+                    tx_throttled_packets: 8,
+                    tx_throttled_bytes: 800,
+                    sampled_at_ms: 3_000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         ledger.on_hibernate("m_rl", None, 4_000).unwrap();
         ledger.on_after_wake("m_rl", Some(28), None, 5_000).unwrap();
         // New tap starts from zero kernel counters.
         ledger
-            .record_sample("m_rl", RawSample { ifindex: 28, tx_throttled_packets: 2, tx_throttled_bytes: 200, sampled_at_ms: 6_000, ..Default::default() })
+            .record_sample(
+                "m_rl",
+                RawSample {
+                    ifindex: 28,
+                    tx_throttled_packets: 2,
+                    tx_throttled_bytes: 200,
+                    sampled_at_ms: 6_000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let t = ledger.machine_totals("m_rl").unwrap();
         assert_eq!(t.tx_throttled_packets, 10);
@@ -328,26 +426,47 @@ mod tests {
         let mut ledger = LineageLedger::new();
         ledger.on_boot(mk_identity("m_kvm", "kvm", "acme", 10), 1_000, None);
         ledger
-            .set_kvm_exit_reasons("m_kvm", &[(12, 500), (1, 900), (48, 700), (30, 50), (31, 0), (200, 20)])
+            .set_kvm_exit_reasons(
+                "m_kvm",
+                &[(12, 500), (1, 900), (48, 700), (30, 50), (31, 0), (200, 20)],
+            )
             .unwrap();
         let top = ledger.top_kvm_exit_reasons("m_kvm", 3);
         let labels: Vec<&str> = top.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, vec!["EXTERNAL_INTERRUPT", "EPT_VIOLATION", "HLT"]);
         assert_eq!(ledger.kvm_exit_reasons("m_kvm").len(), 5);
 
-        ledger.set_rate_limit("m_kvm", RateLimit::new(1_048_576, 2_097_152)).unwrap();
         ledger
-            .record_sample("m_kvm", RawSample { ifindex: 10, tx_throttled_packets: 3, tx_throttled_bytes: 4_242, sampled_at_ms: 2_000, ..Default::default() })
+            .set_rate_limit("m_kvm", RateLimit::new(1_048_576, 2_097_152))
+            .unwrap();
+        ledger
+            .record_sample(
+                "m_kvm",
+                RawSample {
+                    ifindex: 10,
+                    tx_throttled_packets: 3,
+                    tx_throttled_bytes: 4_242,
+                    sampled_at_ms: 2_000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let prom = render_prometheus(&ledger);
-        assert!(prom.contains("virtax_meter_tx_throttled_packets_total{machine_id=\"m_kvm\",parent_id=\"none\"} 3"));
-        assert!(prom.contains("virtax_meter_tx_throttled_bytes_total{machine_id=\"m_kvm\",parent_id=\"none\"} 4242"));
+        assert!(prom.contains(
+            "virtax_meter_tx_throttled_packets_total{machine_id=\"m_kvm\",parent_id=\"none\"} 3"
+        ));
+        assert!(prom.contains(
+            "virtax_meter_tx_throttled_bytes_total{machine_id=\"m_kvm\",parent_id=\"none\"} 4242"
+        ));
         assert!(prom.contains("virtax_meter_policy_rate_limit_bps{machine_id=\"m_kvm\"} 1048576"));
         assert!(prom.contains("virtax_meter_kvm_exits_total{machine_id=\"m_kvm\",reason=\"HLT\",reason_code=\"12\"} 500"));
         assert!(prom.contains("reason=\"EXIT_200\""));
 
         let bill = render_billing_tree(&ledger);
         assert!(bill.contains("KVM VM-exit top3: EXTERNAL_INTERRUPT=900 (#1), EPT_VIOLATION=700 (#48), HLT=500 (#12)"), "{bill}");
-        assert!(bill.contains("Rate limit: 1048576 B/s burst=2097152 B"), "{bill}");
+        assert!(
+            bill.contains("Rate limit: 1048576 B/s burst=2097152 B"),
+            "{bill}"
+        );
     }
 }

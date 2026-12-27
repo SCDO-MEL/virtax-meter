@@ -25,11 +25,19 @@ pub fn parse_proc_status_mem_bytes(status_content: &str) -> (u64, u64) {
     let mut peak_bytes = 0u64;
     for line in status_content.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 rss_bytes = kb.saturating_mul(1024);
             }
         } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 peak_bytes = kb.saturating_mul(1024);
             }
         }
@@ -127,7 +135,8 @@ mod tests {
         let stat = "227026 (virtax-vmm (v1)) S 1 227026 227026 0 -1 4194304 100 0 0 0 125 45 0 0 20 0 4 0 12345 551856000 2022";
         assert_eq!(parse_proc_stat_cpu_us(stat, 100), Some(1_700_000));
 
-        let status = "Name:\tvirtax-vmm\nVmPeak:\t  551856 kB\nVmHWM:\t   16384 kB\nVmRSS:\t    8192 kB\n";
+        let status =
+            "Name:\tvirtax-vmm\nVmPeak:\t  551856 kB\nVmHWM:\t   16384 kB\nVmRSS:\t    8192 kB\n";
         assert_eq!(
             parse_proc_status_mem_bytes(status),
             (8192 * 1024, 16384 * 1024)
@@ -143,7 +152,10 @@ mod tests {
     #[test]
     fn samples_current_process_on_linux() {
         let m = sample_process_compute(std::process::id());
-        assert!(m.mem_rss_bytes > 0, "expected positive VmRSS for test process");
+        assert!(
+            m.mem_rss_bytes > 0,
+            "expected positive VmRSS for test process"
+        );
         assert!(m.mem_peak_bytes >= m.mem_rss_bytes);
     }
 }

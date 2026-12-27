@@ -128,7 +128,10 @@ fn check_bearer_auth(expected: Option<&str>, header: Option<&str>) -> bool {
     let Some(hdr) = header else {
         return false;
     };
-    let Some(token) = hdr.strip_prefix("Bearer ").or_else(|| hdr.strip_prefix("bearer ")) else {
+    let Some(token) = hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| hdr.strip_prefix("bearer "))
+    else {
         return false;
     };
     constant_time_eq(token.trim().as_bytes(), secret.as_bytes())
@@ -500,10 +503,10 @@ fn handle_client(
                         r#"{"error":"provide cidr and/or port"}"#.to_owned() + "\n",
                     )
                 } else {
-                    let policy = agg
-                        .lock()
-                        .unwrap()
-                        .add_block_rule(cidr.clone(), port, mode.clone());
+                    let policy =
+                        agg.lock()
+                            .unwrap()
+                            .add_block_rule(cidr.clone(), port, mode.clone());
                     let broadcast_body = json!({
                         "cidr": cidr,
                         "port": port,
@@ -602,10 +605,10 @@ fn handle_client(
                 let burst = v.get("burst_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
                 match rate {
                     Some(rate_bps) => {
-                        let policy = agg
-                            .lock()
-                            .unwrap()
-                            .set_rate_limit(mid.clone(), rate_bps, burst);
+                        let policy =
+                            agg.lock()
+                                .unwrap()
+                                .set_rate_limit(mid.clone(), rate_bps, burst);
                         let broadcast_body = json!({
                             "machine_id": mid,
                             "rate_bytes_per_sec": rate_bps,
@@ -708,10 +711,8 @@ fn handle_client(
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("")
                                     .to_owned();
-                                let err = v
-                                    .get("error")
-                                    .and_then(|x| x.as_str())
-                                    .map(str::to_owned);
+                                let err =
+                                    v.get("error").and_then(|x| x.as_str()).map(str::to_owned);
                                 Ok((ok, records, head, err))
                             }
                             Err(e) => Err(format!("invalid /audit/verify json: {e}")),
@@ -756,7 +757,11 @@ pub fn run_hub_server_with_config(cfg: HubConfig) -> std::io::Result<()> {
     eprintln!(
         "[virtax-meter-hub] v0.5.0 Fleet Control Plane listening on http://{} (auth={}, pricing: vcpu=USD {}/hr gib=USD {}/hr egress=USD {}/GB)",
         cfg.listen,
-        if auth_token.is_some() { "bearer" } else { "open" },
+        if auth_token.is_some() {
+            "bearer"
+        } else {
+            "open"
+        },
         cfg.pricing.price_vcpu_hr,
         cfg.pricing.price_gib_hr,
         cfg.pricing.price_egress_gb,
@@ -850,7 +855,10 @@ mod tests {
             }],
             points: pts,
             bpf_prog_stats: vec![],
-            audit_head: AuditHead { seq: 2, chain_hash: "h2".to_owned() },
+            audit_head: AuditHead {
+                seq: 2,
+                chain_hash: "h2".to_owned(),
+            },
             flows: vec![FleetFlowEvent {
                 ts_ms: 1000,
                 node_id: "worker-0".to_owned(),
@@ -899,7 +907,10 @@ mod tests {
             }],
             points: BTreeMap::new(),
             bpf_prog_stats: vec![],
-            audit_head: AuditHead { seq: 1, chain_hash: "h1".to_owned() },
+            audit_head: AuditHead {
+                seq: 1,
+                chain_hash: "h1".to_owned(),
+            },
             flows: vec![],
         };
         let (code, resp1) = http_request(
@@ -910,9 +921,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, 200);
-        assert!(resp1.contains("0.0.0.0/0"), "expected auto-quarantine in desired_policy: {resp1}");
+        assert!(
+            resp1.contains("0.0.0.0/0"),
+            "expected auto-quarantine in desired_policy: {resp1}"
+        );
 
-        let (code, bill_str) = http_request("GET", &join_url(&hub_url, "/fleet/bill"), None, 2000).unwrap();
+        let (code, bill_str) =
+            http_request("GET", &join_url(&hub_url, "/fleet/bill"), None, 2000).unwrap();
         assert_eq!(code, 200);
         let bill: Value = serde_json::from_str(&bill_str).unwrap();
         assert_eq!(bill["node_count"], 2);
@@ -920,7 +935,12 @@ mod tests {
         assert_eq!(bill["by_lineage"][0]["lineage_root"], "mch_parent");
         assert_eq!(bill["by_lineage"][0]["totals"]["vcpu_ns"], 1_200_000);
         assert_eq!(bill["by_lineage"][0]["totals"]["tx_bytes"], 3000);
-        assert!(bill["by_lineage"][0]["cost_usd"]["total_usd"].as_f64().unwrap() > 0.0);
+        assert!(
+            bill["by_lineage"][0]["cost_usd"]["total_usd"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
 
         let (code, flows_str) = http_request(
             "GET",
@@ -933,15 +953,23 @@ mod tests {
         let flows_v: Value = serde_json::from_str(&flows_str).unwrap();
         assert_eq!(flows_v["count"], 1);
 
-        let (code, q_str) = http_request("GET", &join_url(&hub_url, "/fleet/quota"), None, 2000).unwrap();
+        let (code, q_str) =
+            http_request("GET", &join_url(&hub_url, "/fleet/quota"), None, 2000).unwrap();
         assert_eq!(code, 200);
         let qv: Value = serde_json::from_str(&q_str).unwrap();
         assert_eq!(qv["quotas"][0]["breached"], true);
 
-        let (code, _) = http_request("DELETE", &join_url(&hub_url, "/fleet/quota/mch_parent"), None, 2000).unwrap();
+        let (code, _) = http_request(
+            "DELETE",
+            &join_url(&hub_url, "/fleet/quota/mch_parent"),
+            None,
+            2000,
+        )
+        .unwrap();
         assert_eq!(code, 200);
 
-        let (code, metrics) = http_request("GET", &join_url(&hub_url, "/fleet/metrics"), None, 2000).unwrap();
+        let (code, metrics) =
+            http_request("GET", &join_url(&hub_url, "/fleet/metrics"), None, 2000).unwrap();
         assert_eq!(code, 200);
         assert!(metrics.contains("virtax_fleet_vm_vcpu_ns_total"));
         assert!(metrics.contains("virtax_fleet_lineage_cost_usd_total"));
@@ -959,7 +987,13 @@ mod tests {
         })
         .unwrap();
 
-        let (code, _) = http_request("POST", &join_url(&hub_url, "/fleet/ingest"), Some(&payload), 2000).unwrap();
+        let (code, _) = http_request(
+            "POST",
+            &join_url(&hub_url, "/fleet/ingest"),
+            Some(&payload),
+            2000,
+        )
+        .unwrap();
         assert_eq!(code, 401);
 
         let (code, _) = http_request_with_auth(
@@ -983,8 +1017,15 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("\"ok\":true"));
 
-        let qreq = json!({"lineage_root": "m1", "max_egress_bytes": 1000, "action": "quarantine"}).to_string();
-        let (code, _) = http_request("POST", &join_url(&hub_url, "/fleet/quota"), Some(&qreq), 2000).unwrap();
+        let qreq = json!({"lineage_root": "m1", "max_egress_bytes": 1000, "action": "quarantine"})
+            .to_string();
+        let (code, _) = http_request(
+            "POST",
+            &join_url(&hub_url, "/fleet/quota"),
+            Some(&qreq),
+            2000,
+        )
+        .unwrap();
         assert_eq!(code, 401);
         let (code, _) = http_request_with_auth(
             "POST",

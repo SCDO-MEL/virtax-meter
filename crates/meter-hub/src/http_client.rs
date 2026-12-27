@@ -52,8 +52,8 @@ pub fn http_request_with_auth(
         .map_err(|e| format!("resolve {addr}: {e}"))?
         .next()
         .ok_or_else(|| format!("no socket address for {addr}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&sock_addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let body_bytes = body.unwrap_or("").as_bytes();
@@ -69,12 +69,18 @@ pub fn http_request_with_auth(
     } else {
         format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
     };
-    stream.write_all(req.as_bytes()).map_err(|e| format!("write headers {addr}: {e}"))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write headers {addr}: {e}"))?;
     if !body_bytes.is_empty() {
-        stream.write_all(body_bytes).map_err(|e| format!("write body {addr}: {e}"))?;
+        stream
+            .write_all(body_bytes)
+            .map_err(|e| format!("write body {addr}: {e}"))?;
     }
     let mut resp = Vec::with_capacity(4096);
-    stream.read_to_end(&mut resp).map_err(|e| format!("read response {addr}: {e}"))?;
+    stream
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("read response {addr}: {e}"))?;
     let resp_str = String::from_utf8_lossy(&resp).to_string();
     let (hdr, resp_body) = resp_str
         .split_once("\r\n\r\n")

@@ -5,31 +5,76 @@ use std::fmt::Write;
 /// Render Prometheus exposition format (`/metrics`) with full lineage and drop labels.
 pub fn render_prometheus(ledger: &LineageLedger) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# HELP virtax_vm_tx_bytes_total Total egress bytes sent by microVM epoch.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_vm_tx_bytes_total Total egress bytes sent by microVM epoch."
+    );
     let _ = writeln!(out, "# TYPE virtax_vm_tx_bytes_total counter");
-    let _ = writeln!(out, "# HELP virtax_vm_rx_bytes_total Total ingress bytes received by microVM epoch.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_vm_rx_bytes_total Total ingress bytes received by microVM epoch."
+    );
     let _ = writeln!(out, "# TYPE virtax_vm_rx_bytes_total counter");
-    let _ = writeln!(out, "# HELP virtax_vm_vcpu_ns_total Total KVM vCPU nanoseconds consumed by microVM epoch.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_vm_vcpu_ns_total Total KVM vCPU nanoseconds consumed by microVM epoch."
+    );
     let _ = writeln!(out, "# TYPE virtax_vm_vcpu_ns_total counter");
-    let _ = writeln!(out, "# HELP virtax_vm_egress_flows_total Total egress flows observed.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_vm_egress_flows_total Total egress flows observed."
+    );
     let _ = writeln!(out, "# TYPE virtax_vm_egress_flows_total counter");
-    let _ = writeln!(out, "# HELP virtax_vm_egress_anomalies_total Total egress policy anomalies observed.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_vm_egress_anomalies_total Total egress policy anomalies observed."
+    );
     let _ = writeln!(out, "# TYPE virtax_vm_egress_anomalies_total counter");
-    let _ = writeln!(out, "# HELP virtax_meter_tx_dropped_packets_total Total egress packets dropped in-kernel via TCX_DROP.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_tx_dropped_packets_total Total egress packets dropped in-kernel via TCX_DROP."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_tx_dropped_packets_total counter");
-    let _ = writeln!(out, "# HELP virtax_meter_tx_dropped_bytes_total Total egress bytes dropped in-kernel via TCX_DROP.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_tx_dropped_bytes_total Total egress bytes dropped in-kernel via TCX_DROP."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_tx_dropped_bytes_total counter");
-    let _ = writeln!(out, "# HELP virtax_meter_policy_enforce Current per-microVM eBPF policy mode (0=audit, 1=enforce).");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_policy_enforce Current per-microVM eBPF policy mode (0=audit, 1=enforce)."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_policy_enforce gauge");
-    let _ = writeln!(out, "# HELP virtax_meter_tx_throttled_packets_total Total egress packets dropped in-kernel by the per-microVM token-bucket rate limiter.");
-    let _ = writeln!(out, "# TYPE virtax_meter_tx_throttled_packets_total counter");
-    let _ = writeln!(out, "# HELP virtax_meter_tx_throttled_bytes_total Total egress bytes dropped in-kernel by the per-microVM token-bucket rate limiter.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_tx_throttled_packets_total Total egress packets dropped in-kernel by the per-microVM token-bucket rate limiter."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE virtax_meter_tx_throttled_packets_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_tx_throttled_bytes_total Total egress bytes dropped in-kernel by the per-microVM token-bucket rate limiter."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_tx_throttled_bytes_total counter");
-    let _ = writeln!(out, "# HELP virtax_meter_policy_rate_limit_bps Configured per-microVM egress token-bucket rate in bytes per second (0 = unlimited).");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_policy_rate_limit_bps Configured per-microVM egress token-bucket rate in bytes per second (0 = unlimited)."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_policy_rate_limit_bps gauge");
-    let _ = writeln!(out, "# HELP virtax_meter_policy_rate_limit_burst_bytes Configured per-microVM egress token-bucket burst size in bytes.");
-    let _ = writeln!(out, "# TYPE virtax_meter_policy_rate_limit_burst_bytes gauge");
-    let _ = writeln!(out, "# HELP virtax_meter_kvm_exits_total KVM VM exits per microVM grouped by Intel VMX exit reason.");
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_policy_rate_limit_burst_bytes Configured per-microVM egress token-bucket burst size in bytes."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE virtax_meter_policy_rate_limit_burst_bytes gauge"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP virtax_meter_kvm_exits_total KVM VM exits per microVM grouped by Intel VMX exit reason."
+    );
     let _ = writeln!(out, "# TYPE virtax_meter_kvm_exits_total counter");
 
     for (id, epochs, totals) in ledger.all_machines() {
@@ -44,16 +89,33 @@ pub fn render_prometheus(ledger: &LineageLedger) -> String {
                 "machine_id=\"{}\",name=\"{}\",tenant=\"{}\",network=\"{}\",parent_id=\"{}\",source_point=\"{}\",epoch=\"{}\"",
                 id.machine_id, id.name, id.tenant, id.network, parent, point, ep.epoch_id
             );
-            let _ = writeln!(out, "virtax_vm_tx_bytes_total{{{labels}}} {}", ep.counters.tx_bytes);
-            let _ = writeln!(out, "virtax_vm_rx_bytes_total{{{labels}}} {}", ep.counters.rx_bytes);
-            let _ = writeln!(out, "virtax_vm_vcpu_ns_total{{{labels}}} {}", ep.counters.vcpu_ns);
-            let _ = writeln!(out, "virtax_vm_egress_flows_total{{{labels}}} {}", ep.counters.egress_flows);
-            let _ = writeln!(out, "virtax_vm_egress_anomalies_total{{{labels}}} {}", ep.counters.egress_anomalies);
+            let _ = writeln!(
+                out,
+                "virtax_vm_tx_bytes_total{{{labels}}} {}",
+                ep.counters.tx_bytes
+            );
+            let _ = writeln!(
+                out,
+                "virtax_vm_rx_bytes_total{{{labels}}} {}",
+                ep.counters.rx_bytes
+            );
+            let _ = writeln!(
+                out,
+                "virtax_vm_vcpu_ns_total{{{labels}}} {}",
+                ep.counters.vcpu_ns
+            );
+            let _ = writeln!(
+                out,
+                "virtax_vm_egress_flows_total{{{labels}}} {}",
+                ep.counters.egress_flows
+            );
+            let _ = writeln!(
+                out,
+                "virtax_vm_egress_anomalies_total{{{labels}}} {}",
+                ep.counters.egress_anomalies
+            );
         }
-        let drop_labels = format!(
-            "machine_id=\"{}\",parent_id=\"{}\"",
-            id.machine_id, parent
-        );
+        let drop_labels = format!("machine_id=\"{}\",parent_id=\"{}\"", id.machine_id, parent);
         let _ = writeln!(
             out,
             "virtax_meter_tx_dropped_packets_total{{{drop_labels}}} {}",
@@ -105,7 +167,10 @@ pub fn render_prometheus(ledger: &LineageLedger) -> String {
 pub fn render_billing_tree(ledger: &LineageLedger) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "VIRTAX-METER LINEAGE BILLING REPORT (v0.3.0)");
-    let _ = writeln!(out, "==========================================================================");
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
     for (id, epochs, totals) in ledger.all_machines() {
         let lineage = match (&id.parent_machine_id, &id.source_point_id) {
             (Some(p), Some(pt)) => format!(" [forked from {p} via {pt}]"),
@@ -181,7 +246,10 @@ pub fn render_billing_tree(ledger: &LineageLedger) -> String {
         );
     }
     let grand = ledger.cluster_totals();
-    let _ = writeln!(out, "--------------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "--------------------------------------------------------------------------"
+    );
     let _ = writeln!(
         out,
         "CLUSTER TOTAL (zero double-count): tx={}B rx={}B vcpu={:.2}ms flows={} anomalies={} dropped={}pkts({}B) throttled={}pkts({}B)",

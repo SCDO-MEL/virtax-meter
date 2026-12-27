@@ -340,10 +340,19 @@ impl LineageLedger {
                 tx_packets: delta_or_reset(prev.tx_packets, sample.tx_packets),
                 rx_bytes: delta_or_reset(prev.rx_bytes, sample.rx_bytes),
                 rx_packets: delta_or_reset(prev.rx_packets, sample.rx_packets),
-                tx_dropped_packets: delta_or_reset(prev.tx_dropped_packets, sample.tx_dropped_packets),
+                tx_dropped_packets: delta_or_reset(
+                    prev.tx_dropped_packets,
+                    sample.tx_dropped_packets,
+                ),
                 tx_dropped_bytes: delta_or_reset(prev.tx_dropped_bytes, sample.tx_dropped_bytes),
-                tx_throttled_packets: delta_or_reset(prev.tx_throttled_packets, sample.tx_throttled_packets),
-                tx_throttled_bytes: delta_or_reset(prev.tx_throttled_bytes, sample.tx_throttled_bytes),
+                tx_throttled_packets: delta_or_reset(
+                    prev.tx_throttled_packets,
+                    sample.tx_throttled_packets,
+                ),
+                tx_throttled_bytes: delta_or_reset(
+                    prev.tx_throttled_bytes,
+                    sample.tx_throttled_bytes,
+                ),
                 vcpu_ns: delta_or_reset(prev.vcpu_ns, sample.vcpu_ns),
                 vm_exits: delta_or_reset(prev.vm_exits, sample.vm_exits),
                 egress_flows: 0,
@@ -532,7 +541,9 @@ impl LineageLedger {
     }
 
     pub fn machine_totals(&self, machine_id: &str) -> Option<ResourceCounters> {
-        self.machines.get(machine_id).map(MachineLedger::total_counters)
+        self.machines
+            .get(machine_id)
+            .map(MachineLedger::total_counters)
     }
 
     pub fn active_epoch_id(&self, machine_id: &str) -> Option<u64> {
@@ -576,9 +587,5 @@ impl LineageLedger {
 }
 
 fn delta_or_reset(prev: u64, curr: u64) -> u64 {
-    if curr >= prev {
-        curr - prev
-    } else {
-        curr
-    }
+    if curr >= prev { curr - prev } else { curr }
 }

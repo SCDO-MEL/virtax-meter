@@ -29,7 +29,11 @@ pub mod sha256;
 #[cfg(feature = "std")]
 pub fn virtax_tap_name(prefix: &str, machine: &str, net: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
-    for byte in machine.bytes().chain(core::iter::once(b'/')).chain(net.bytes()) {
+    for byte in machine
+        .bytes()
+        .chain(core::iter::once(b'/'))
+        .chain(net.bytes())
+    {
         hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
     }
     let mut name = format!("{prefix}{hash:08x}");

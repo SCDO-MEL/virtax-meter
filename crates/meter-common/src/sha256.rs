@@ -211,8 +211,8 @@ pub fn verify_audit_log(contents: &str) -> Result<AuditVerifyReport, (usize, Str
         if line.is_empty() {
             continue;
         }
-        let mut value: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| (line_no, format!("invalid JSON: {e}")))?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| (line_no, format!("invalid JSON: {e}")))?;
         let obj = value
             .as_object()
             .ok_or_else(|| (line_no, "record is not a JSON object".to_owned()))?;
@@ -231,23 +231,35 @@ pub fn verify_audit_log(contents: &str) -> Result<AuditVerifyReport, (usize, Str
             .ok_or_else(|| (line_no, "missing hash".to_owned()))?
             .to_owned();
         if seq != expected_seq {
-            return Err((line_no, format!("seq mismatch: expected {expected_seq}, found {seq}")));
+            return Err((
+                line_no,
+                format!("seq mismatch: expected {expected_seq}, found {seq}"),
+            ));
         }
         if prev_hash != prev {
-            return Err((line_no, "prev_hash does not match previous record hash".to_owned()));
+            return Err((
+                line_no,
+                "prev_hash does not match previous record hash".to_owned(),
+            ));
         }
         if let Some(o) = value.as_object_mut() {
             o.remove("hash");
         }
         let computed = audit_chain_hash(&prev_hash, &value);
         if computed != hash {
-            return Err((line_no, "hash mismatch: record content was modified".to_owned()));
+            return Err((
+                line_no,
+                "hash mismatch: record content was modified".to_owned(),
+            ));
         }
         prev = hash;
         expected_seq += 1;
         records += 1;
     }
-    Ok(AuditVerifyReport { records, head: prev })
+    Ok(AuditVerifyReport {
+        records,
+        head: prev,
+    })
 }
 
 /// Recover `(next_seq, head_hash)` from an existing audit log so a restarted daemon

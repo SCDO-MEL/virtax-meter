@@ -1,4 +1,6 @@
-use meter_common::{EgressEventRaw, FlowEventRaw, KvmCounters, KvmExitStat, LpmIpv4Key, TapCounters};
+use meter_common::{
+    EgressEventRaw, FlowEventRaw, KvmCounters, KvmExitStat, LpmIpv4Key, TapCounters,
+};
 use std::ffi::{CString, c_char, c_void};
 
 #[repr(C)]
@@ -122,8 +124,14 @@ impl LiveBpf {
     }
 
     /// Install (or, with rate 0, remove) the per-tap token bucket in `policy_ratelimit_map`.
-    pub fn set_ratelimit(&self, ifindex: u32, rate_bytes_per_sec: u64, burst_bytes: u64) -> Result<(), i32> {
-        let rc = unsafe { meter_bpf_set_ratelimit(self.ptr, ifindex, rate_bytes_per_sec, burst_bytes) };
+    pub fn set_ratelimit(
+        &self,
+        ifindex: u32,
+        rate_bytes_per_sec: u64,
+        burst_bytes: u64,
+    ) -> Result<(), i32> {
+        let rc =
+            unsafe { meter_bpf_set_ratelimit(self.ptr, ifindex, rate_bytes_per_sec, burst_bytes) };
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
@@ -137,7 +145,9 @@ impl LiveBpf {
     pub fn read_kvm_exits(&self, tgid: u32) -> Vec<(u32, u64)> {
         const MAX_REASONS: usize = 256;
         let mut buf = [KvmExitStat::default(); MAX_REASONS];
-        let n = unsafe { meter_bpf_read_kvm_exits(self.ptr, tgid, buf.as_mut_ptr(), MAX_REASONS as i32) };
+        let n = unsafe {
+            meter_bpf_read_kvm_exits(self.ptr, tgid, buf.as_mut_ptr(), MAX_REASONS as i32)
+        };
         if n <= 0 {
             return Vec::new();
         }

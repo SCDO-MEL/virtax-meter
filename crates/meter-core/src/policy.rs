@@ -129,7 +129,9 @@ impl EgressPolicy {
             }
         }
         if self.denied_ports.contains(&dst_port)
-            || (!self.allowed_ports.is_empty() && dst_port != 0 && !self.allowed_ports.contains(&dst_port))
+            || (!self.allowed_ports.is_empty()
+                && dst_port != 0
+                && !self.allowed_ports.contains(&dst_port))
         {
             flags.push(AnomalyFlag::UnexpectedPort { port: dst_port });
         }

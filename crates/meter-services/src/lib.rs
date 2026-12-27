@@ -146,7 +146,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(flags.listen, "10.64.0.2");
-        assert_eq!(flags.worker_socket, PathBuf::from("/run/virtax/hosted.sock"));
+        assert_eq!(
+            flags.worker_socket,
+            PathBuf::from("/run/virtax/hosted.sock")
+        );
     }
 
     #[test]
@@ -158,7 +161,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&mid_path, "00000000000000000000000000000001\n").unwrap();
 
-        let cap = handle_guest_hook(GuestHook::BeforeCapture, &mid_path, &state_path, 100, 1).unwrap();
+        let cap =
+            handle_guest_hook(GuestHook::BeforeCapture, &mid_path, &state_path, 100, 1).unwrap();
         assert!(!cap.machine_id_regenerated);
         assert_eq!(cap.guest_machine_id, "00000000000000000000000000000001");
 
@@ -166,7 +170,14 @@ mod tests {
         assert!(!wake.machine_id_regenerated);
         assert_eq!(wake.guest_machine_id, "00000000000000000000000000000001");
 
-        let fork = handle_guest_hook(GuestHook::AfterStartFromPoint, &mid_path, &state_path, 300, 3).unwrap();
+        let fork = handle_guest_hook(
+            GuestHook::AfterStartFromPoint,
+            &mid_path,
+            &state_path,
+            300,
+            3,
+        )
+        .unwrap();
         assert!(fork.machine_id_regenerated);
         assert_eq!(fork.guest_machine_id.len(), 32);
         assert_ne!(fork.guest_machine_id, "00000000000000000000000000000001");

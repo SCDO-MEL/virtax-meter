@@ -176,7 +176,8 @@ impl PricingConfig {
         let compute_usd = cpu_hrs * self.price_vcpu_hr;
 
         let mem_gib = (counters.compute.mem_rss_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-        let mem_secs = ((counters.vcpu_ns as f64) / 1e9).max((counters.compute.cpu_usage_us as f64) / 1e6);
+        let mem_secs =
+            ((counters.vcpu_ns as f64) / 1e9).max((counters.compute.cpu_usage_us as f64) / 1e6);
         let effective_mem_hrs = if counters.compute.mem_rss_bytes > 0 {
             mem_secs.max(1.0) / 3600.0
         } else {

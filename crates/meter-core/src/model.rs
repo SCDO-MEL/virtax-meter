@@ -75,10 +75,16 @@ impl ResourceCounters {
         self.tx_packets = self.tx_packets.saturating_add(other.tx_packets);
         self.rx_bytes = self.rx_bytes.saturating_add(other.rx_bytes);
         self.rx_packets = self.rx_packets.saturating_add(other.rx_packets);
-        self.tx_dropped_packets = self.tx_dropped_packets.saturating_add(other.tx_dropped_packets);
+        self.tx_dropped_packets = self
+            .tx_dropped_packets
+            .saturating_add(other.tx_dropped_packets);
         self.tx_dropped_bytes = self.tx_dropped_bytes.saturating_add(other.tx_dropped_bytes);
-        self.tx_throttled_packets = self.tx_throttled_packets.saturating_add(other.tx_throttled_packets);
-        self.tx_throttled_bytes = self.tx_throttled_bytes.saturating_add(other.tx_throttled_bytes);
+        self.tx_throttled_packets = self
+            .tx_throttled_packets
+            .saturating_add(other.tx_throttled_packets);
+        self.tx_throttled_bytes = self
+            .tx_throttled_bytes
+            .saturating_add(other.tx_throttled_bytes);
         self.vcpu_ns = self.vcpu_ns.saturating_add(other.vcpu_ns);
         self.vm_exits = self.vm_exits.saturating_add(other.vm_exits);
         self.egress_flows = self.egress_flows.saturating_add(other.egress_flows);
@@ -187,8 +193,15 @@ pub struct RateLimit {
 
 impl RateLimit {
     pub fn new(rate_bytes_per_sec: u64, burst_bytes: u64) -> Self {
-        let burst_bytes = if burst_bytes == 0 { rate_bytes_per_sec } else { burst_bytes };
-        Self { rate_bytes_per_sec, burst_bytes }
+        let burst_bytes = if burst_bytes == 0 {
+            rate_bytes_per_sec
+        } else {
+            burst_bytes
+        };
+        Self {
+            rate_bytes_per_sec,
+            burst_bytes,
+        }
     }
 
     pub fn is_limited(&self) -> bool {
