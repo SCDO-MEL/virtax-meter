@@ -11,8 +11,9 @@ if [ -z "${VIRTAX_API_KEY:-}" ] && [ -f "$HOME/virtax/.virtax-state/api-key" ]; 
   export VIRTAX_API_KEY="$(cat "$HOME/virtax/.virtax-state/api-key")"
 fi
 
-BIN="/home/scdo/virtax-meter/target/release/virtax-meter"
-BPF_OBJ="/home/scdo/virtax-meter/ebpf/virtax_meter.bpf.o"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${VIRTAX_METER_BIN:-$REPO_DIR/target/release/virtax-meter}"
+BPF_OBJ="${VIRTAX_METER_BPF_OBJ:-$REPO_DIR/ebpf/virtax_meter.bpf.o}"
 AUDIT_LOG="/tmp/virtax-meter-demo-audit.jsonl"
 DAEMON_LOG="/tmp/virtax-meter-demo-daemon.log"
 

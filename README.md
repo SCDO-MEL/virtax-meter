@@ -1,17 +1,44 @@
-# virtax-meter (v0.5.0)
+# virtax-meter (v0.6.0)
 
 [![CI](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml/badge.svg)](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml)
 
-**Per-microVM eBPF Metering, Kernel RingBuffer Flow Telemetry, Unified CPU/Memory/IO/Network Cross-Host Lineage Cost Billing, Autonomous Anti-Evasion Quotas, In-Kernel `TCX_DROP` Enforcement, SHA-256 Hash-Chained Audit & Fleet Web Console for [Virtax](https://virtax.dev).**
+Per-microVM eBPF metering, kernel RingBuffer flow telemetry, cross-host lineage cost accounting (CPU, memory, IO, network), lineage quotas, in-kernel `TCX_DROP` enforcement, SHA-256 hash-chained audit and a fleet web console for [Virtax](https://virtax.dev).
 
 > Built from scratch for the **Virtax Holiday Hackathon** (Dec 2026) — solo entry by Ying Zhang (`SCDO-MEL`).
-> Verified live on **Ubuntu 26.04.1 LTS**, **Linux Kernel `7.0.0-56-generic`**, **KVM**, and **Virtax `0.1.21`**, plus 2-host Frankfurt cloud cluster benchmarks (v0.4.0).
+> Verified live on **Ubuntu 26.04.1 LTS**, **Linux Kernel `7.0.0-56-generic`**, **KVM**, and **Virtax `0.1.21`**, plus two separate 2-host Frankfurt runs (v0.4.0 on 2026-12-26 and v0.5.0 on 2026-12-27).
+
+---
+
+## What's New in v0.6.0 — bpffs Pinning for Daemon Restarts, `doctor` Preflight & `vx` Discovery
+
+1. **eBPF map and TCX link pinning (`--pin-path`, default `/sys/fs/bpf/virtax_meter`)**
+   - After load, the libbpf loader pins every dataplane map (`meter_tap_counters`, `meter_kvm_counters`, `meter_vcpu_entry`, `kvm_exit_reason_map`, `meter_egress_rb`, `flow_events`, `policy_mode_map`, `policy_deny_cidrs`, `policy_deny_ports`, `policy_ratelimit_map`) under the pin directory.
+   - On the next start, existing pins are opened with `bpf_obj_get` and reused with `bpf_map__reuse_fd` before `bpf_object__load`, so kernel counters and programmed policy map entries from the previous process remain in place.
+   - Each tap's TCX links are pinned as `<pin_dir>/tx_if<ifindex>` and `<pin_dir>/rx_if<ifindex>`. Closing the daemon's link fds does not detach pinned links. On restart, `attach` reopens a pinned link pair when both links are still TCX links on the same ifindex, instead of detaching and re-attaching. An explicit detach (VM stopped or tap replaced) unpins and detaches the links.
+   - `--reset-pins` removes existing pins in the directory and starts with fresh maps and links. `--no-pin` disables pinning.
+   - If the pin directory cannot be created, is not on bpffs, or is not writable, the loader logs the reason and runs unpinned. If loading with reused maps fails (for example after an incompatible dataplane change), the pins are dropped and the object is loaded again with fresh maps.
+   - `GET /health` reports `bpf_pinned`, `bpf_reused_maps`, `bpf_reused_links` and `bpf_pin_path`.
+   - On restart, a tap whose pinned TCX links are reused keeps the kernel `policy_mode_map` and `policy_ratelimit_map` entries. The daemon hydrates its in-memory mode and rate limit from those maps, and restores denied CIDRs and ports from the pinned deny maps, so `/policy` and `/metrics` match the kernel. A tap attached fresh after the restart (new ifindex, or links not reused) still receives the configured default policy.
+   - `bpf_reused_links` in `GET /health` is read from the loader when the request is served, after taps have been reattached.
+   - Scope: pinning preserves kernel state. The userspace lineage counters are still rebuilt in memory; see Limitations.
+2. **`vx` discovery** — the previous user-specific default path is removed. `vx` is resolved in this order: `--vx` / `--vx-bin`, `VIRTAX_VX_BIN`, `vx` on `PATH`, `$HOME/.local/bin/vx`, `/home/$SUDO_USER/.local/bin/vx` (plain `sudo`, where `HOME` is `/root`), `/Users/$SUDO_USER/.local/bin/vx`, `/usr/local/bin/vx`, `/usr/bin/vx`, then bare `vx`. The default BPF object path is resolved from `--bpf-obj`, `VIRTAX_METER_BPF_OBJ`, `./ebpf/virtax_meter.bpf.o`, paths relative to the executable, then `/usr/local/lib/virtax-meter/virtax_meter.bpf.o`.
+3. **`virtax-meter doctor [--vx-bin <path>] [--bpf-obj <path>] [--pin-path <dir>] [--no-pin] [--json]`** — checks the kernel release (>= 6.17, otherwise WARN), `/dev/kvm` read/write access, bpffs at `/sys/fs/bpf` and pin-directory writability, effective privileges (uid 0, `CAP_SYS_ADMIN`, or `CAP_BPF` + `CAP_NET_ADMIN` from `CapEff`), `vx` resolution, presence of `virtax_meter.bpf.o`, and `virtax-x*` interfaces. Exit code 0 means no FAIL; exit code 1 means at least one FAIL (missing or inaccessible `/dev/kvm`, missing privileges, or missing BPF object). WARN and INFO rows do not change the exit code. Unknown arguments exit 2.
+
+```bash
+sudo ./target/release/virtax-meter doctor
+./target/release/virtax-meter doctor --json
+
+# Default: pin maps and TCX links under /sys/fs/bpf/virtax_meter
+sudo -E ./target/release/virtax-meter run --bpf-obj ./ebpf/virtax_meter.bpf.o
+# Restart the daemon: pinned maps and links are reused (health shows bpf_reused_maps > 0)
+curl -s http://127.0.0.1:9464/health
+```
 
 ---
 
 ## What's New in v0.5.0 — RingBuffer Security Stream, Unified Resource Cost & Autonomous Anti-Evasion Quotas
 
-`virtax-meter v0.5.0` closes the loop from **kernel-level packet & VMM telemetry** to **autonomous cross-host financial & security enforcement**:
+`virtax-meter v0.5.0` connects kernel packet and VMM telemetry to cross-host usage accounting and quota enforcement:
 
 ```mermaid
 flowchart LR
@@ -67,7 +94,7 @@ virtax-meter fleet-bill  --hub http://127.0.0.1:9110
 
 ## Why Virtax Needs `virtax-meter`
 
-Virtax unlocks sub-second **Point Capture**, **Instant Fork** (`vx machine create --point`), **Hibernation/Wake**, and **Live Migration** for KVM microVMs. Out of the box, Virtax's `UsageReports` API only emits cluster-level license inventory counts (total machines/disks/networks) — leaving four hard systems problems unsolved for production multi-tenant and AI-agent workloads:
+Virtax provides sub-second **Point Capture**, **Instant Fork** (`vx machine create --point`), **Hibernation/Wake**, and **Live Migration** for KVM microVMs. Out of the box, Virtax's `UsageReports` API only emits cluster-level license inventory counts (total machines/disks/networks) — leaving four systems problems unsolved for production multi-tenant and AI-agent workloads:
 
 1. **Dataplane Coexistence**: Virtax owns each microVM tap device using its own Aya eBPF TCX classifier (`at_the_machine`). Any third-party observability or enforcement hook must coexist cleanly without disrupting overlay routing, ARP/DHCP, or Virtax egress rules.
 2. **In-Kernel Active Egress Enforcement**: Operators running untrusted code or AI agents inside microVMs need hot-reloadable, per-microVM **`AUDIT` ↔ `ENFORCE`** switching that drops denied CIDRs (e.g. cloud IMDS `169.254.169.254/32`) and denied ports (e.g. port `22`) at line rate in the kernel (`TCX_DROP`) without restarting VMs or detaching eBPF.
@@ -166,7 +193,7 @@ flowchart TB
 ## Key Technical Highlights
 
 - **Deterministic Tap Resolution (Exact Match to Virtax)**: Computes `format!("{prefix}{fnv1a32(\"{machine_id}/{net}\"):08x}")` truncated to 15 chars (matching `worker/bin/src/vmm.rs:270`) and maps VMM PIDs via `/proc/<pid>/fdinfo/*` (`iff:`).
-- **Zero-Conflict TCX Chaining + Line-Rate `TCX_DROP`**: Attaches `virtax_meter_tx` via `bpf_link_create(..., BPF_TCX_INGRESS, BPF_F_BEFORE)` ahead of Virtax's `at_the_machine` (`Order::Last`). Evaluates IPv4 destinations against `BPF_MAP_TYPE_LPM_TRIE` (`policy_deny_cidrs`) and L4 destination ports against `policy_deny_ports`. When matched and the tap's `policy_mode_map` entry is `ENFORCE (1)`, increments per-CPU `tx_dropped_packets/bytes`, emits an `enforced: true` ringbuf alert, and returns `TCX_DROP (2)`; otherwise returns `TCX_NEXT (-1)` so Virtax forwards allowed traffic seamlessly.
+- **Zero-Conflict TCX Chaining + Line-Rate `TCX_DROP`**: Attaches `virtax_meter_tx` via `bpf_link_create(..., BPF_TCX_INGRESS, BPF_F_BEFORE)` ahead of Virtax's `at_the_machine` (`Order::Last`). Evaluates IPv4 destinations against `BPF_MAP_TYPE_LPM_TRIE` (`policy_deny_cidrs`) and L4 destination ports against `policy_deny_ports`. When matched and the tap's `policy_mode_map` entry is `ENFORCE (1)`, increments per-CPU `tx_dropped_packets/bytes`, emits an `enforced: true` ringbuf alert, and returns `TCX_DROP (2)`; otherwise returns `TCX_NEXT (-1)` so Virtax forwards allowed traffic unchanged.
 - **Lineage-Accurate `UsageEpoch` State Machine & Policy Inheritance**:
   - `before-capture` seals Epoch 0 (`SEALED(PointCapture)`) and carries forward the raw tap baseline into Epoch 1 (`PostCapture`).
   - `after-start-from-point` links clones (`parent_machine_id`, `source_point_id`), inherits the parent's `PolicyMode`, regenerates `/etc/machine-id` (via `meter-services` guest hook), and opens Clone Epoch 0 at **0 bytes** — guaranteeing **zero double-counting** across *N* clones.
@@ -260,7 +287,7 @@ mch_99ee64a5b5e71d364a54 (v02-c1) tenant=acme tap=virtax-x0e813e0 mode=ENFORCE [
 | `/bill` | `GET` | Human-readable Point-lineage billing tree with per-VM rate limit, throttled totals and KVM VM-exit top-3 |
 | `/audit` | `GET` | Recent DNS/TLS SNI & kernel drop records (NDJSON) |
 | `/audit/verify` | `GET` | Verify the SHA-256 hash chain of the on-disk `audit.jsonl` |
-| `/health` | `GET` | Health check JSON |
+| `/health` | `GET` | Health check JSON, including `bpf_pinned`, `bpf_reused_maps`, `bpf_reused_links`, `bpf_pin_path` |
 
 ---
 
@@ -318,8 +345,9 @@ Run the automated live demo or kernel overhead benchmark:
 - **v0.1.0 (Dec 26, 2026)**: Initial release — CO-RE eBPF TCX `BPF_F_BEFORE` coexistence with Virtax `at_the_machine`, KVM vCPU tracepoints, zero-double-count Point-lineage `UsageEpoch` ledger, guest `/etc/machine-id` hook, zero-decryption DNS/TLS SNI audit, Prometheus `/metrics`.
 - **v0.2.0 (Dec 26, 2026)**: Added in-kernel active egress enforcement (`BPF_MAP_TYPE_LPM_TRIE` CIDR + port hash + `TCX_DROP`), hot-reloadable `/policy/*` HTTP API with policy persistence across Point forks & Hibernate/Wake tap recreation, Prometheus drop counters, real `kernel.bpf_stats_enabled=1` nanosecond overhead benchmark (`scripts/bench.sh`), and zero-dependency embedded dark-mode Web Console (`/` + SSE `/events`).
 - **v0.3.0 (Dec 26, 2026)**: Added in-kernel per-microVM token-bucket egress rate limiter (`policy_ratelimit_map` + `bpf_spin_lock`, `/policy/ratelimit`, throttled counters), per-microVM KVM VM-exit reason telemetry (`kvm_exit_reason_map`, `virtax_meter_kvm_exits_total`, bill top-3), SHA-256 hash-chained `audit.jsonl` with `virtax-meter verify-audit`, interactive Web Console controls and KVM exit bars, and rate-limit inheritance across Point forks and Hibernate/Wake tap rebind.
+- **v0.6.0 (Dec 30, 2026)**: bpffs map and TCX link pinning for daemon restarts (`--pin-path`, `--no-pin`, `--reset-pins`, `/health` pin status), `vx` and BPF object discovery without user-specific default paths, `virtax-meter doctor` preflight, and separate labelling of the v0.4.0 and v0.5.0 Frankfurt runs.
 
-## Live 2-Host Frankfurt Multi-Node Verification (v0.4.0)
+## Live 2-Host Frankfurt Multi-Node Verification — v0.4.0 run (2026-12-26)
 
 Verified live across two dedicated Frankfurt (`fra`) `boxd` AMD EPYC hosts (8 vCPU / 32 GiB RAM each, Linux `6.18.0-boxd6`, `virtax-host-dkms` 0.1.21 loaded, `vx 0.1.21`, `0.190 ms` private LAN RTT):
 
@@ -336,4 +364,20 @@ Verified live across two dedicated Frankfurt (`fra`) `boxd` AMD EPYC hosts (8 vC
   - **Merged Lineage Total**: `tx=69,022 B`, `rx=918,932 B`, `dropped_pkts=2`, `throttled_pkts=9`
 - **Kernel BPF Overhead (`kernel.bpf_stats_enabled=1`, `6.18.0-boxd6`)**: `virtax_meter_tx` `6,468.8 ns/call` (60 calls), `virtax_meter_rx` `936.8 ns/call` (68 calls).
 - **Cross-Host SHA-256 Audit Verify & Tamper Detection (`GET /fleet/audit/verify`)**: Clean fleet passed `2/2` (`fra-worker-0`: 45 records, `fra-worker-1`: 56 records); 1-byte tamper in `fra-worker-1`'s audit log was immediately caught (`ok=false`, `passed=1/2`, `failed=1`).
-- **Portability Hardening**: Added `__u64` bounds-narrowing for Clang 18 + Linux 6.18 BPF verifier in `ebpf/virtax_meter.bpf.c` and automatic `tracefs` capability detection in `ebpf/loader.c` so `virtax-meter` runs seamlessly on both full generic kernels (with KVM tracepoints) and minimal cloud kernels without `tracefs`.
+- **Portability Hardening**: Added `__u64` bounds-narrowing for Clang 18 + Linux 6.18 BPF verifier in `ebpf/virtax_meter.bpf.c` and automatic `tracefs` capability detection in `ebpf/loader.c` so `virtax-meter` runs on both full generic kernels (with KVM tracepoints) and minimal cloud kernels without `tracefs`.
+
+## Live 2-Host Frankfurt Multi-Node Verification — v0.5.0 run (2026-12-27)
+
+A separate run from the v0.4.0 run above, on two Frankfurt `boxd` hosts (Linux `6.18.0-boxd6`, `vx 0.1.21`). Figures below come from the v0.5.0 demo log and release notes and are not comparable one-to-one with the v0.4.0 numbers, because the workload and hosts differed.
+
+- **Private LAN RTT**: `0.396 ms` (v0.4.0 run recorded `0.190 ms`).
+- **RingBuffer flows**: 20 events (`ALLOW_SYN=16`, `DROP_CIDR=2`, `DROP_RATE=2`).
+- **Unified lineage bill**: `CPU=37,551,095 us`, `RSS=219.7 MB`, `TX=104,390 B`, total `$0.000438 USD`.
+- **Kernel BPF overhead** (`kernel.bpf_stats_enabled=1`): `virtax_meter_tx` `5,052.7 ns/call`, `virtax_meter_rx` `1,077.4 ns/call`.
+- **Quota breach**: cap `128,966 B`, forked child pushed lineage egress to `171,622 B`; hub `policy_epoch=4` and `0.0.0.0/0` quarantine on both hosts.
+- **SHA-256 audit verify**: clean fleet `2/2` (`fra-worker-0`: 20 records, `fra-worker-1`: 28 records); after tampering with `fra-worker-1`, `passed=1/2` (v0.4.0 run recorded 45 and 56 records).
+
+## Limitations
+
+- bpffs pinning keeps kernel maps and TCX links alive across a daemon restart. The lineage ledger, machine phases and audit sequence state held in daemon memory are rebuilt after restart; the audit hash chain resumes from the on-disk JSONL file. The first sample of a rediscovered machine after a restart opens a new in-memory epoch, and that first sample records the full surviving kernel counter as its delta, so billed totals in the daemon can include traffic already billed before the restart.
+- Pinned TCX links keep the program from the run that created them. Use `--reset-pins` after upgrading the eBPF dataplane.

@@ -12,7 +12,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${VIRTAX_METER_BIN:-$REPO_DIR/target/release/virtax-meter}"
 BPF_OBJ="${VIRTAX_METER_BPF_OBJ:-$REPO_DIR/ebpf/virtax_meter.bpf.o}"
-VX_BIN="${VX_BIN:-$(command -v vx || echo /home/scdo/.local/bin/vx)}"
+VX_BIN="${VX_BIN:-$(command -v vx || echo vx)}"
 
 if [[ ! -x "$BIN" ]]; then
   echo "[quickstart] Building virtax-meter v0.4.0 release binary..."

@@ -1,17 +1,18 @@
 mod bpf_ffi;
+mod doctor;
 
 use bpf_ffi::LiveBpf;
 use meter_common::sha256::{resume_audit_chain, seal_audit_record, verify_audit_log};
 use meter_common::{
-    EgressEventRaw, FLOW_DIR_INGRESS, FlowEventRaw, REASON_DENIED_CIDR, REASON_DENIED_PORT,
-    REASON_RATE_LIMITED, constant_time_eq, flow_action_label, virtax_tap_name,
+    EgressEventRaw, FLOW_DIR_INGRESS, FlowEventRaw, LpmIpv4Key, REASON_DENIED_CIDR,
+    REASON_DENIED_PORT, REASON_RATE_LIMITED, constant_time_eq, flow_action_label, virtax_tap_name,
 };
 use meter_core::ledger::LineageLedger;
 use meter_core::metrics::{render_billing_tree, render_prometheus};
 use meter_core::model::{
     ComputeMetrics, EgressAuditRecord, MachineIdentity, PolicyMode, RateLimit, RawSample,
 };
-use meter_core::policy::{EgressPolicy, parse_dns_qname, parse_tls_sni};
+use meter_core::policy::{CidrRule, EgressPolicy, parse_dns_qname, parse_tls_sni};
 use meter_core::proc_metrics::sample_process_compute;
 use meter_hub::http_client::{http_request_with_auth, join_url};
 use meter_hub::model::{
@@ -51,6 +52,55 @@ struct DaemonState {
     policy_epoch: u64,
     point_parents: BTreeMap<String, String>,
     started_at_ms: u64,
+    /// bpffs pinning state reported by `GET /health`.
+    bpf_pin: BpfPinStatus,
+}
+
+/// Pinning configuration for `virtax-meter run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinConfig {
+    enabled: bool,
+    path: String,
+    reset: bool,
+}
+
+impl Default for PinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: doctor::DEFAULT_PIN_PATH.to_owned(),
+            reset: false,
+        }
+    }
+}
+
+impl PinConfig {
+    /// Effective pin directory passed to the loader (`None` when pinning is disabled or invalid).
+    fn effective_dir(&self) -> Option<&str> {
+        if self.enabled && doctor::valid_pin_path(&self.path) {
+            Some(self.path.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+/// Snapshot of loader pinning state exposed in `/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct BpfPinStatus {
+    pinned: bool,
+    reused_maps: u32,
+    reused_links: u32,
+    pin_path: Option<String>,
+}
+
+fn bpf_pin_status_json(p: &BpfPinStatus) -> Value {
+    json!({
+        "bpf_pinned": p.pinned,
+        "bpf_reused_maps": p.reused_maps,
+        "bpf_reused_links": p.reused_links,
+        "bpf_pin_path": p.pin_path,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -265,6 +315,41 @@ fn append_chained_audit(st: &mut DaemonState, rec: &EgressAuditRecord) -> Value 
 
 /// Apply the machine's stored policy mode and token-bucket rate limit to a tap ifindex.
 /// Called on every fresh attach, including Point-clone creation and Hibernate/Wake rebind.
+/// True when this attach reopened a TCX link pair pinned by a previous daemon run
+/// whose maps were also reused. In that case the kernel still holds the policy that
+/// was programmed before the restart, and the fresh in-memory defaults must not overwrite it.
+fn should_preserve_kernel_policy(reused_maps: u32, tap_reused: bool) -> bool {
+    reused_maps > 0 && tap_reused
+}
+
+fn policy_mode_from_kernel(mode: Option<u32>) -> PolicyMode {
+    match mode {
+        Some(v) if v == PolicyMode::Enforce.as_u32() => PolicyMode::Enforce,
+        _ => PolicyMode::Audit,
+    }
+}
+
+fn cidr_label_from_lpm(key: LpmIpv4Key) -> String {
+    let ip = std::net::Ipv4Addr::from(key.ipv4_be.to_ne_bytes());
+    format!("{ip}/{}", key.prefixlen)
+}
+
+/// Copy preserved kernel deny lists into the daemon's in-memory egress policy.
+fn hydrate_deny_lists_from_kernel(st: &mut DaemonState, bpf: &LiveBpf) {
+    let mut cidrs = Vec::new();
+    for key in bpf.list_deny_cidrs() {
+        let label = cidr_label_from_lpm(key);
+        if let Some(rule) = CidrRule::parse(&label)
+            && !cidrs.iter().any(|r: &CidrRule| r.label == rule.label)
+        {
+            cidrs.push(rule);
+        }
+    }
+    cidrs.sort_by(|a, b| a.label.cmp(&b.label));
+    st.policy.denied_cidrs = cidrs;
+    st.policy.denied_ports = bpf.list_deny_ports();
+}
+
 fn apply_machine_kernel_policy(bpf: &LiveBpf, st: &DaemonState, mid: &str, ifindex: u32) {
     let mode = st.ledger.policy_mode(mid);
     let _ = bpf.set_policy_mode(ifindex, mode.as_u32());
@@ -1025,11 +1110,24 @@ fn handle_http_client(
         }
         ("GET", "/health") => {
             let st = state.lock().unwrap();
-            (
-                "200 OK",
-                "application/json",
-                json!({"status": "ok", "role": "worker", "version": "0.5.0", "node_id": st.node_id, "policy_epoch": st.policy_epoch}).to_string() + "\n",
-            )
+            ("200 OK", "application/json", {
+                let mut v = json!({"status": "ok", "role": "worker", "version": env!("CARGO_PKG_VERSION"), "node_id": st.node_id, "policy_epoch": st.policy_epoch});
+                // reused_links grows as attach_tap reopens pinned TCX links, which happens
+                // after startup, so read the live loader counter instead of the startup snapshot.
+                let mut pin_status = st.bpf_pin.clone();
+                pin_status.reused_links = bpf.reused_links();
+                pin_status.reused_maps = bpf.reused_maps();
+                pin_status.pinned = bpf.is_pinned();
+                if let (Some(obj), Some(pin)) = (
+                    v.as_object_mut(),
+                    bpf_pin_status_json(&pin_status).as_object(),
+                ) {
+                    for (k, val) in pin {
+                        obj.insert(k.clone(), val.clone());
+                    }
+                }
+                v.to_string() + "\n"
+            })
         }
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
     };
@@ -1289,7 +1387,29 @@ fn reconcile_once(
                 }
                 match bpf.attach_tap(ifx) {
                     Ok(()) => {
-                        apply_machine_kernel_policy(bpf, &st, mid, ifx);
+                        if should_preserve_kernel_policy(bpf.reused_maps(), bpf.tap_was_reused(ifx))
+                        {
+                            // Kernel policy survived the restart. Hydrate userspace from it;
+                            // do not write the rebuilt default (audit / unlimited) back.
+                            let mode = policy_mode_from_kernel(bpf.get_policy_mode(ifx));
+                            let rl = match bpf.get_ratelimit(ifx) {
+                                Some((rate, burst)) if rate > 0 => RateLimit {
+                                    rate_bytes_per_sec: rate,
+                                    burst_bytes: burst,
+                                },
+                                _ => RateLimit::default(),
+                            };
+                            let _ = st.ledger.set_policy_mode(mid, mode);
+                            let _ = st.ledger.set_rate_limit(mid, rl);
+                            eprintln!(
+                                "[virtax-meter] preserved kernel policy for {mid} on ifindex {ifx} across restart [mode={} rate_limit={} B/s burst={} B]",
+                                mode.as_str(),
+                                rl.rate_bytes_per_sec,
+                                rl.burst_bytes
+                            );
+                        } else {
+                            apply_machine_kernel_policy(bpf, &st, mid, ifx);
+                        }
                         let mode = st.ledger.policy_mode(mid);
                         let rl = st.ledger.rate_limit(mid);
                         st.attached_ifindexes.insert(mid.to_owned(), ifx);
@@ -1524,11 +1644,12 @@ fn apply_desired_policy(bpf: &LiveBpf, st: &mut DaemonState, dp: &FleetDesiredPo
 }
 
 fn run_live_daemon(args: &[String]) {
-    let mut bpf_obj = "/home/scdo/virtax-meter/ebpf/virtax_meter.bpf.o".to_owned();
+    let mut bpf_obj_explicit: Option<String> = None;
     let mut listen = "127.0.0.1:9464".to_owned();
     let mut audit_log = "/tmp/virtax-meter-audit.jsonl".to_owned();
     let mut tap_prefix = "virtax-x".to_owned();
-    let mut vx_bin = "/home/scdo/.local/bin/vx".to_owned();
+    let mut vx_explicit: Option<String> = None;
+    let mut pin_cfg = PinConfig::default();
     let mut default_mode = PolicyMode::Audit;
     let mut hub_url: Option<String> = None;
     let mut node_id = read_hostname();
@@ -1543,7 +1664,7 @@ fn run_live_daemon(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--bpf-obj" if i + 1 < args.len() => {
-                bpf_obj = args[i + 1].clone();
+                bpf_obj_explicit = Some(args[i + 1].clone());
                 i += 2;
             }
             "--listen" if i + 1 < args.len() => {
@@ -1558,9 +1679,22 @@ fn run_live_daemon(args: &[String]) {
                 tap_prefix = args[i + 1].clone();
                 i += 2;
             }
-            "--vx" if i + 1 < args.len() => {
-                vx_bin = args[i + 1].clone();
+            "--vx" | "--vx-bin" if i + 1 < args.len() => {
+                vx_explicit = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--pin-path" if i + 1 < args.len() => {
+                pin_cfg.path = args[i + 1].clone();
+                pin_cfg.enabled = true;
+                i += 2;
+            }
+            "--no-pin" => {
+                pin_cfg.enabled = false;
+                i += 1;
+            }
+            "--reset-pins" => {
+                pin_cfg.reset = true;
+                i += 1;
             }
             "--hub" if i + 1 < args.len() => {
                 hub_url = Some(args[i + 1].clone());
@@ -1599,6 +1733,9 @@ fn run_live_daemon(args: &[String]) {
     }
 
     let resolved_agent_url = agent_url.unwrap_or_else(|| format!("http://{listen}"));
+    let bpf_obj = doctor::resolve_bpf_obj(bpf_obj_explicit.as_deref());
+    let vx_bin = doctor::resolve_vx_bin(vx_explicit.as_deref());
+    eprintln!("[virtax-meter] vx binary: {vx_bin}");
     let policy = EgressPolicy::default();
     let (audit_next_seq, audit_head_hash, audit_records) = match fs::read_to_string(&audit_log) {
         Ok(existing) => {
@@ -1625,16 +1762,68 @@ fn run_live_daemon(args: &[String]) {
         policy_epoch: 0,
         point_parents: BTreeMap::new(),
         started_at_ms: now_ms(),
+        bpf_pin: BpfPinStatus::default(),
     }));
 
     // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
     let cb_ptr = Box::into_raw(Box::new(Arc::clone(&state))) as *mut c_void;
-    let bpf = Arc::new(LiveBpf::open(&bpf_obj, on_egress_event, cb_ptr).expect("load eBPF object"));
+    let pin_dir = pin_cfg.effective_dir().map(str::to_owned);
+    if pin_cfg.enabled && pin_dir.is_none() {
+        eprintln!(
+            "[virtax-meter] warning: invalid --pin-path '{}'; running without bpffs pinning",
+            pin_cfg.path
+        );
+    }
+    let bpf = Arc::new(
+        LiveBpf::open_with_pins(
+            &bpf_obj,
+            pin_dir.as_deref(),
+            pin_cfg.reset,
+            on_egress_event,
+            cb_ptr,
+        )
+        .expect("load eBPF object"),
+    );
+    let pin_status = BpfPinStatus {
+        pinned: bpf.is_pinned(),
+        reused_maps: bpf.reused_maps(),
+        reused_links: bpf.reused_links(),
+        pin_path: if bpf.is_pinned() {
+            pin_dir.clone()
+        } else {
+            None
+        },
+    };
+    state.lock().unwrap().bpf_pin = pin_status.clone();
+    if pin_dir.is_some() {
+        eprintln!(
+            "[virtax-meter] bpffs pinning: active={} path={} reused_maps={} reset_pins={}",
+            pin_status.pinned,
+            pin_dir.as_deref().unwrap_or("-"),
+            pin_status.reused_maps,
+            pin_cfg.reset
+        );
+    } else {
+        eprintln!("[virtax-meter] bpffs pinning: disabled");
+    }
     bpf.set_flow_cb(on_flow_event, cb_ptr);
-    sync_policy_maps_initial(&bpf, &policy);
+    if bpf.reused_maps() > 0 {
+        // Pinned deny maps already contain the previous run's rules, including custom
+        // CIDRs and any default the operator removed. Adopt them instead of rewriting defaults.
+        let mut st = state.lock().unwrap();
+        hydrate_deny_lists_from_kernel(&mut st, &bpf);
+        eprintln!(
+            "[virtax-meter] restored denied CIDRs {:?} and ports {:?} from pinned kernel maps",
+            st.policy.denied_cidr_labels(),
+            st.policy.denied_ports
+        );
+    } else {
+        sync_policy_maps_initial(&bpf, &policy);
+    }
     let auth_arc = Arc::new(auth_token.filter(|s| !s.is_empty()));
     eprintln!(
-        "[virtax-meter] v0.5.0 node={node_id} loaded eBPF {bpf_obj} + flow_events RingBuffer + /proc compute sampler + KVM tracepoints + LPM Trie policy + token-bucket rate limiter (default_mode={}, auth={})",
+        "[virtax-meter] v{} node={node_id} loaded eBPF {bpf_obj} + flow_events RingBuffer + /proc compute sampler + KVM tracepoints + LPM Trie policy + token-bucket rate limiter (default_mode={}, auth={})",
+        env!("CARGO_PKG_VERSION"),
         default_mode.as_str(),
         if auth_arc.is_some() { "bearer" } else { "open" }
     );
@@ -2152,6 +2341,10 @@ fn main() {
                 }
             }
         }
+        "doctor" => {
+            let code = doctor::run_doctor(&args[2..]);
+            std::process::exit(code);
+        }
         "hub" => run_hub_cmd(&args[2..]),
         "fleet-bill" => run_fleet_bill_cmd(&args[2..]),
         "fleet-flows" => run_fleet_flows_cmd(&args[2..]),
@@ -2169,7 +2362,8 @@ fn main() {
         "guest-hook" => run_guest_hook_cmd(&args[2..]),
         _ => {
             eprintln!(
-                "virtax-meter v0.5.0 commands: hub | run | bill | audit | watch | verify-audit <path> | fleet-bill | fleet-flows | fleet-quota <set|list|delete> | fleet-verify | guest-hook"
+                "virtax-meter v{} commands: doctor | hub | run | bill | audit | watch | verify-audit <path> | fleet-bill | fleet-flows | fleet-quota <set|list|delete> | fleet-verify | guest-hook",
+                env!("CARGO_PKG_VERSION")
             );
             std::process::exit(1);
         }
@@ -2191,5 +2385,91 @@ mod tests {
             normalize_hub_url("http://10.0.0.1:9110"),
             "http://10.0.0.1:9110"
         );
+    }
+
+    #[test]
+    fn pin_config_defaults_and_effective_dir() {
+        let d = PinConfig::default();
+        assert!(d.enabled);
+        assert!(!d.reset);
+        assert_eq!(d.path, "/sys/fs/bpf/virtax_meter");
+        assert_eq!(d.effective_dir(), Some("/sys/fs/bpf/virtax_meter"));
+
+        let disabled = PinConfig {
+            enabled: false,
+            ..PinConfig::default()
+        };
+        assert_eq!(disabled.effective_dir(), None);
+
+        let custom = PinConfig {
+            path: "/sys/fs/bpf/custom_meter".to_owned(),
+            reset: true,
+            ..PinConfig::default()
+        };
+        assert_eq!(custom.effective_dir(), Some("/sys/fs/bpf/custom_meter"));
+        assert!(custom.reset);
+
+        let invalid = PinConfig {
+            path: "relative/pins".to_owned(),
+            ..PinConfig::default()
+        };
+        assert_eq!(invalid.effective_dir(), None);
+    }
+
+    #[test]
+    fn health_pin_status_serialization() {
+        let fresh = bpf_pin_status_json(&BpfPinStatus::default());
+        assert_eq!(fresh["bpf_pinned"], false);
+        assert_eq!(fresh["bpf_reused_maps"], 0);
+        assert!(fresh["bpf_pin_path"].is_null());
+
+        let restarted = bpf_pin_status_json(&BpfPinStatus {
+            pinned: true,
+            reused_maps: 10,
+            reused_links: 4,
+            pin_path: Some("/sys/fs/bpf/virtax_meter".to_owned()),
+        });
+        let text = restarted.to_string();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["bpf_pinned"], true);
+        assert_eq!(parsed["bpf_reused_maps"], 10);
+        assert_eq!(parsed["bpf_reused_links"], 4);
+        assert_eq!(parsed["bpf_pin_path"], "/sys/fs/bpf/virtax_meter");
+    }
+
+    #[test]
+    fn preserved_kernel_policy_only_when_maps_and_tap_links_were_reused() {
+        assert!(should_preserve_kernel_policy(10, true));
+        assert!(!should_preserve_kernel_policy(10, false));
+        assert!(!should_preserve_kernel_policy(0, true));
+        assert!(!should_preserve_kernel_policy(0, false));
+    }
+
+    #[test]
+    fn kernel_policy_mode_hydration_maps_enforce_and_missing_entries() {
+        assert_eq!(policy_mode_from_kernel(Some(1)), PolicyMode::Enforce);
+        assert_eq!(policy_mode_from_kernel(Some(0)), PolicyMode::Audit);
+        assert_eq!(policy_mode_from_kernel(None), PolicyMode::Audit);
+        let key = LpmIpv4Key {
+            prefixlen: 32,
+            ipv4_be: u32::from_ne_bytes([1, 1, 1, 1]),
+        };
+        assert_eq!(cidr_label_from_lpm(key), "1.1.1.1/32");
+    }
+
+    #[test]
+    fn health_reports_live_reused_links_after_attach() {
+        let startup = BpfPinStatus {
+            pinned: true,
+            reused_maps: 10,
+            reused_links: 0,
+            pin_path: Some("/sys/fs/bpf/virtax_meter".to_owned()),
+        };
+        let mut live = startup.clone();
+        live.reused_links = 2;
+        let parsed = bpf_pin_status_json(&live);
+        assert_eq!(parsed["bpf_pinned"], true);
+        assert_eq!(parsed["bpf_reused_maps"], 10);
+        assert_eq!(parsed["bpf_reused_links"], 2);
     }
 }

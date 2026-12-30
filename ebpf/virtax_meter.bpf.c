@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// virtax-meter v0.5.0 eBPF dataplane — coexists with Virtax TCX programs,
+// virtax-meter v0.6.0 eBPF dataplane — coexists with Virtax TCX programs,
 // enforces LPM Trie CIDR + port deny rules, per-VM token-bucket egress rate
 // limiting (TCX_DROP), per-VM KVM VM-exit reason telemetry, and compact
 // RingBuffer real-time flow & policy-drop telemetry (flow_events).

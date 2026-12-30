@@ -313,7 +313,7 @@ fn handle_client(
             json!({
                 "status": "ok",
                 "role": "hub",
-                "version": "0.5.0",
+                "version": "0.6.0",
                 "auth_enabled": auth_token.is_some(),
             })
             .to_string()
@@ -755,7 +755,7 @@ pub fn run_hub_server_with_config(cfg: HubConfig) -> std::io::Result<()> {
     let auth_token = Arc::new(cfg.auth_token.filter(|s| !s.is_empty()));
     let listener = TcpListener::bind(&cfg.listen)?;
     eprintln!(
-        "[virtax-meter-hub] v0.5.0 Fleet Control Plane listening on http://{} (auth={}, pricing: vcpu=USD {}/hr gib=USD {}/hr egress=USD {}/GB)",
+        "[virtax-meter-hub] v0.6.0 Fleet Control Plane listening on http://{} (auth={}, pricing: vcpu=USD {}/hr gib=USD {}/hr egress=USD {}/GB)",
         cfg.listen,
         if auth_token.is_some() {
             "bearer"
@@ -806,7 +806,7 @@ mod tests {
 
         let (code, body) = http_request("GET", &join_url(&hub_url, "/health"), None, 2000).unwrap();
         assert_eq!(code, 200);
-        assert!(body.contains("0.5.0"));
+        assert!(body.contains("0.6.0"));
 
         let (code, html) = http_request("GET", &join_url(&hub_url, "/"), None, 2000).unwrap();
         assert_eq!(code, 200);
