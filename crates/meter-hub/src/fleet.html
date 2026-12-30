@@ -357,6 +357,6 @@ const es = new EventSource('/fleet/events');
 es.onopen = () => { $('sse-pill').textContent = 'SSE LIVE'; $('sse-pill').className = 'pill pill-ok'; };
 es.onerror = () => { $('sse-pill').textContent = 'SSE RECONNECTING'; $('sse-pill').className = 'pill pill-warn'; };
 es.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch (e) {} };
-<\/script>
+</script>
 </body>
 </html>
