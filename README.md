@@ -1,4 +1,4 @@
-# virtax-meter (v0.6.0)
+# virtax-meter (v0.7.0)
 
 [![CI](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml/badge.svg)](https://github.com/SCDO-MEL/virtax-meter/actions/workflows/ci.yml)
 
@@ -6,6 +6,18 @@ Per-microVM eBPF metering, kernel RingBuffer flow telemetry, cross-host lineage 
 
 > Built from scratch for the **Virtax Holiday Hackathon** (Dec 2026) — solo entry by Ying Zhang (`SCDO-MEL`).
 > Verified live on **Ubuntu 26.04.1 LTS**, **Linux Kernel `7.0.0-56-generic`**, **KVM**, and **Virtax `0.1.21`**, plus two separate 2-host Frankfurt runs (v0.4.0 on 2026-12-26 and v0.5.0 on 2026-12-27).
+
+---
+
+## What's New in v0.7.0 — Restart Counter Baseline Alignment
+
+- When the daemon starts and reuses pinned maps (`bpf_reused_maps > 0`), the first observation of a tap that survived the restart is installed as that machine's ledger baseline instead of being billed. The surviving kernel counters already include usage billed by the previous process, so the first post-restart sample records `delta = 0` and later samples bill exact increments (`new_total - baseline`).
+- A tap counts as surviving the restart when its pinned TCX link pair was reused, or when the tap already existed when the daemon started and its kernel counters are non-zero (for example when the link pins were missing and the links were attached fresh). The daemon snapshots host ifindexes at startup for this check.
+- The baseline covers every counter that feeds the ledger: `tx_bytes`, `tx_packets`, `rx_bytes`, `rx_packets`, `tx_dropped_packets`, `tx_dropped_bytes`, `tx_throttled_packets`, `tx_throttled_bytes`, `vcpu_ns` and `vm_exits`. A baseline is installed only while the machine's active epoch has not recorded a sample, so it never rewrites an epoch that is already tracking deltas.
+- Brand-new VMs created after the restart get a tap that did not exist at startup and has no reused link, so they bill from 0 as before. A fresh start without reused maps (`--reset-pins`, `--no-pin`, or no existing pins) never seeds a baseline.
+- If a kernel counter goes backwards after the baseline was seeded (entry recreated, `new < prev`), the delta is the new value, as for any counter reset, so there is no underflow.
+- Each seeding is logged (`seeded restart counter baseline for <machine> ...`), and `GET /health` reports `baseline_seeded_vms`.
+- The lineage ledger is still held in memory: usage billed before the restart is not restored into the new process, and traffic between the previous process's last sample and the restart is part of the seeded baseline, so it is not billed again by the new process.
 
 ---
 
@@ -20,7 +32,7 @@ Per-microVM eBPF metering, kernel RingBuffer flow telemetry, cross-host lineage 
    - `GET /health` reports `bpf_pinned`, `bpf_reused_maps`, `bpf_reused_links` and `bpf_pin_path`.
    - On restart, a tap whose pinned TCX links are reused keeps the kernel `policy_mode_map` and `policy_ratelimit_map` entries. The daemon hydrates its in-memory mode and rate limit from those maps, and restores denied CIDRs and ports from the pinned deny maps, so `/policy` and `/metrics` match the kernel. A tap attached fresh after the restart (new ifindex, or links not reused) still receives the configured default policy.
    - `bpf_reused_links` in `GET /health` is read from the loader when the request is served, after taps have been reattached.
-   - Scope: pinning preserves kernel state. The userspace lineage counters are still rebuilt in memory; see Limitations.
+   - Scope: pinning preserves kernel state. Since v0.7.0 the rebuilt userspace ledger aligns its counter baseline with the surviving kernel counters; see below.
 2. **`vx` discovery** — the previous user-specific default path is removed. `vx` is resolved in this order: `--vx` / `--vx-bin`, `VIRTAX_VX_BIN`, `vx` on `PATH`, `$HOME/.local/bin/vx`, `/home/$SUDO_USER/.local/bin/vx` (plain `sudo`, where `HOME` is `/root`), `/Users/$SUDO_USER/.local/bin/vx`, `/usr/local/bin/vx`, `/usr/bin/vx`, then bare `vx`. The default BPF object path is resolved from `--bpf-obj`, `VIRTAX_METER_BPF_OBJ`, `./ebpf/virtax_meter.bpf.o`, paths relative to the executable, then `/usr/local/lib/virtax-meter/virtax_meter.bpf.o`.
 3. **`virtax-meter doctor [--vx-bin <path>] [--bpf-obj <path>] [--pin-path <dir>] [--no-pin] [--json]`** — checks the kernel release (>= 6.17, otherwise WARN), `/dev/kvm` read/write access, bpffs at `/sys/fs/bpf` and pin-directory writability, effective privileges (uid 0, `CAP_SYS_ADMIN`, or `CAP_BPF` + `CAP_NET_ADMIN` from `CapEff`), `vx` resolution, presence of `virtax_meter.bpf.o`, and `virtax-x*` interfaces. Exit code 0 means no FAIL; exit code 1 means at least one FAIL (missing or inaccessible `/dev/kvm`, missing privileges, or missing BPF object). WARN and INFO rows do not change the exit code. Unknown arguments exit 2.
 
@@ -346,6 +358,7 @@ Run the automated live demo or kernel overhead benchmark:
 - **v0.2.0 (Dec 26, 2026)**: Added in-kernel active egress enforcement (`BPF_MAP_TYPE_LPM_TRIE` CIDR + port hash + `TCX_DROP`), hot-reloadable `/policy/*` HTTP API with policy persistence across Point forks & Hibernate/Wake tap recreation, Prometheus drop counters, real `kernel.bpf_stats_enabled=1` nanosecond overhead benchmark (`scripts/bench.sh`), and zero-dependency embedded dark-mode Web Console (`/` + SSE `/events`).
 - **v0.3.0 (Dec 26, 2026)**: Added in-kernel per-microVM token-bucket egress rate limiter (`policy_ratelimit_map` + `bpf_spin_lock`, `/policy/ratelimit`, throttled counters), per-microVM KVM VM-exit reason telemetry (`kvm_exit_reason_map`, `virtax_meter_kvm_exits_total`, bill top-3), SHA-256 hash-chained `audit.jsonl` with `virtax-meter verify-audit`, interactive Web Console controls and KVM exit bars, and rate-limit inheritance across Point forks and Hibernate/Wake tap rebind.
 - **v0.6.0 (Dec 30, 2026)**: bpffs map and TCX link pinning for daemon restarts (`--pin-path`, `--no-pin`, `--reset-pins`, `/health` pin status), `vx` and BPF object discovery without user-specific default paths, `virtax-meter doctor` preflight, and separate labelling of the v0.4.0 and v0.5.0 Frankfurt runs.
+- **v0.7.0 (Dec 30, 2026)**: Restart counter baseline alignment — when pinned maps are reused, the first observation of a surviving tap seeds the rebuilt ledger baseline, so the first post-restart sample bills `delta = 0` and later samples bill exact increments; brand-new VMs still bill from 0; `baseline_seeded_vms` in `GET /health`.
 
 ## Live 2-Host Frankfurt Multi-Node Verification — v0.4.0 run (2026-12-26)
 
@@ -379,5 +392,5 @@ A separate run from the v0.4.0 run above, on two Frankfurt `boxd` hosts (Linux `
 
 ## Limitations
 
-- bpffs pinning keeps kernel maps and TCX links alive across a daemon restart. The lineage ledger, machine phases and audit sequence state held in daemon memory are rebuilt after restart; the audit hash chain resumes from the on-disk JSONL file. The first sample of a rediscovered machine after a restart opens a new in-memory epoch, and that first sample records the full surviving kernel counter as its delta, so billed totals in the daemon can include traffic already billed before the restart.
+- bpffs pinning keeps kernel maps and TCX links alive across a daemon restart. The lineage ledger, machine phases and audit sequence state held in daemon memory are rebuilt after restart; the audit hash chain resumes from the on-disk JSONL file. Since v0.7.0 the first observation of a tap that survived the restart seeds the rebuilt ledger's counter baseline, so the first post-restart sample bills `delta = 0` and does not count pre-restart traffic twice. Totals billed before the restart are not restored into the new process, and traffic between the previous process's last sample and the restart falls inside the seeded baseline.
 - Pinned TCX links keep the program from the run that created them. Use `--reset-pins` after upgrading the eBPF dataplane.

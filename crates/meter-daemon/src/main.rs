@@ -54,6 +54,15 @@ struct DaemonState {
     started_at_ms: u64,
     /// bpffs pinning state reported by `GET /health`.
     bpf_pin: BpfPinStatus,
+    /// Tap ifindexes that existed on the host when this daemon process started.
+    /// A tap created after startup (brand-new VM) is never in this set.
+    ifindexes_at_start: BTreeSet<u32>,
+    /// Machines whose restart counter baseline was seeded from pinned kernel maps.
+    baseline_seeded: BTreeSet<String>,
+    /// Machines already sampled once on an attached tap in this process. Only a
+    /// machine's first attached observation can be a restart baseline; later epochs
+    /// opened in this process (wake, post-capture) start from fresh kernel counters.
+    baseline_checked: BTreeSet<String>,
 }
 
 /// Pinning configuration for `virtax-meter run`.
@@ -320,6 +329,57 @@ fn append_chained_audit(st: &mut DaemonState, rec: &EgressAuditRecord) -> Value 
 /// was programmed before the restart, and the fresh in-memory defaults must not overwrite it.
 fn should_preserve_kernel_policy(reused_maps: u32, tap_reused: bool) -> bool {
     reused_maps > 0 && tap_reused
+}
+
+/// Every interface ifindex currently present on the host.
+fn local_ifindexes() -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path().join("ifindex"))
+                && let Ok(ifindex) = raw.trim().parse::<u32>()
+            {
+                out.insert(ifindex);
+            }
+        }
+    }
+    out
+}
+
+/// Whether any surviving kernel counter in `sample` is non-zero.
+fn sample_has_kernel_counters(sample: &RawSample) -> bool {
+    sample.tx_bytes != 0
+        || sample.tx_packets != 0
+        || sample.rx_bytes != 0
+        || sample.rx_packets != 0
+        || sample.tx_dropped_packets != 0
+        || sample.tx_dropped_bytes != 0
+        || sample.tx_throttled_packets != 0
+        || sample.tx_throttled_bytes != 0
+        || sample.vcpu_ns != 0
+        || sample.vm_exits != 0
+}
+
+/// Decide whether the first post-restart observation of a tap must become the ledger
+/// baseline instead of being billed.
+///
+/// Only a daemon that reused pinned maps (`reused_maps > 0`) can see counters left by a
+/// previous run, and only while the machine's active epoch has no baseline yet. The tap
+/// qualifies when its pinned TCX link pair was reused, or when the tap already existed
+/// when this process started and its kernel counters are non-zero (link pins missing or
+/// stale, but the counter maps survived). A tap created after startup is not in
+/// `ifindexes_at_start` and has no reused link, so a brand-new VM bills from 0.
+fn should_seed_restart_baseline(
+    reused_maps: u32,
+    tap_reused: bool,
+    ifindex_present_at_start: bool,
+    counters_nonzero: bool,
+    already_baselined: bool,
+) -> bool {
+    if reused_maps == 0 || already_baselined {
+        return false;
+    }
+    tap_reused || (ifindex_present_at_start && counters_nonzero)
 }
 
 fn policy_mode_from_kernel(mode: Option<u32>) -> PolicyMode {
@@ -1126,6 +1186,12 @@ fn handle_http_client(
                         obj.insert(k.clone(), val.clone());
                     }
                 }
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "baseline_seeded_vms".to_owned(),
+                        json!(st.baseline_seeded.len()),
+                    );
+                }
                 v.to_string() + "\n"
             })
         }
@@ -1439,23 +1505,48 @@ fn reconcile_once(
                 let compute = sample_process_compute(p);
                 st.machine_compute.insert(mid.to_owned(), compute);
             }
-            let _ = st.ledger.record_sample(
-                mid,
-                RawSample {
-                    ifindex: ifx,
-                    tx_bytes: tc.tx_bytes,
-                    tx_packets: tc.tx_packets,
-                    rx_bytes: tc.rx_bytes,
-                    rx_packets: tc.rx_packets,
-                    tx_dropped_packets: tc.tx_dropped_packets,
-                    tx_dropped_bytes: tc.tx_dropped_bytes,
-                    tx_throttled_packets: tc.tx_throttled_packets,
-                    tx_throttled_bytes: tc.tx_throttled_bytes,
-                    vcpu_ns: kc.vcpu_run_ns,
-                    vm_exits: kc.vm_exits,
-                    sampled_at_ms: ts,
-                },
-            );
+            let sample = RawSample {
+                ifindex: ifx,
+                tx_bytes: tc.tx_bytes,
+                tx_packets: tc.tx_packets,
+                rx_bytes: tc.rx_bytes,
+                rx_packets: tc.rx_packets,
+                tx_dropped_packets: tc.tx_dropped_packets,
+                tx_dropped_bytes: tc.tx_dropped_bytes,
+                tx_throttled_packets: tc.tx_throttled_packets,
+                tx_throttled_bytes: tc.tx_throttled_bytes,
+                vcpu_ns: kc.vcpu_run_ns,
+                vm_exits: kc.vm_exits,
+                sampled_at_ms: ts,
+            };
+            // Restart with pinned maps: the surviving kernel counters include usage the
+            // previous process already billed. Install them as the baseline before the
+            // first billing sample so this tick records delta 0 instead of re-billing them.
+            if st.attached_ifindexes.get(mid).copied() == Some(ifx)
+                && should_seed_restart_baseline(
+                    bpf.reused_maps(),
+                    bpf.tap_was_reused(ifx),
+                    st.ifindexes_at_start.contains(&ifx),
+                    sample_has_kernel_counters(&sample),
+                    st.ledger.has_sample_baseline(mid) || st.baseline_checked.contains(mid),
+                )
+                && matches!(st.ledger.seed_restart_baseline(mid, sample), Ok(true))
+            {
+                st.baseline_seeded.insert(mid.to_owned());
+                eprintln!(
+                    "[virtax-meter] seeded restart counter baseline for {mid} on ifindex {ifx} [tx_bytes={} rx_bytes={} tx_dropped_packets={} tx_throttled_packets={} vcpu_ns={} vm_exits={}]; first post-restart sample bills delta 0",
+                    sample.tx_bytes,
+                    sample.rx_bytes,
+                    sample.tx_dropped_packets,
+                    sample.tx_throttled_packets,
+                    sample.vcpu_ns,
+                    sample.vm_exits
+                );
+            }
+            let _ = st.ledger.record_sample(mid, sample);
+            if st.attached_ifindexes.get(mid).copied() == Some(ifx) {
+                st.baseline_checked.insert(mid.to_owned());
+            }
         }
     }
 }
@@ -1763,6 +1854,9 @@ fn run_live_daemon(args: &[String]) {
         point_parents: BTreeMap::new(),
         started_at_ms: now_ms(),
         bpf_pin: BpfPinStatus::default(),
+        ifindexes_at_start: local_ifindexes(),
+        baseline_seeded: BTreeSet::new(),
+        baseline_checked: BTreeSet::new(),
     }));
 
     // Leak a Box<Arc<...>> for the process lifetime so C ringbuf callback has a stable pointer
@@ -2471,5 +2565,58 @@ mod tests {
         assert_eq!(parsed["bpf_pinned"], true);
         assert_eq!(parsed["bpf_reused_maps"], 10);
         assert_eq!(parsed["bpf_reused_links"], 2);
+    }
+
+    #[test]
+    fn restart_baseline_only_seeded_for_taps_that_survived_restart() {
+        // Fresh start (no reused maps): never seed.
+        assert!(!should_seed_restart_baseline(0, true, true, true, false));
+        // Reused maps + reused TCX link: seed even when counters are still zero.
+        assert!(should_seed_restart_baseline(10, true, true, false, false));
+        // Reused maps, links not reused, tap existed at startup with surviving counters.
+        assert!(should_seed_restart_baseline(10, false, true, true, false));
+        // Tap existed at startup but has no counters: nothing to skip, bill from 0.
+        assert!(!should_seed_restart_baseline(10, false, true, false, false));
+        // Brand-new VM created after restart: tap did not exist at startup, no reused link.
+        assert!(!should_seed_restart_baseline(10, false, false, true, false));
+        // Already baselined (later tick, epoch already sampled, or machine already
+        // observed once in this process before a wake / post-capture epoch): never reseed.
+        assert!(!should_seed_restart_baseline(10, true, true, true, true));
+    }
+
+    #[test]
+    fn sample_counter_presence_covers_every_kernel_counter() {
+        let zero = RawSample {
+            ifindex: 3,
+            tx_bytes: 0,
+            tx_packets: 0,
+            rx_bytes: 0,
+            rx_packets: 0,
+            tx_dropped_packets: 0,
+            tx_dropped_bytes: 0,
+            tx_throttled_packets: 0,
+            tx_throttled_bytes: 0,
+            vcpu_ns: 0,
+            vm_exits: 0,
+            sampled_at_ms: 0,
+        };
+        assert!(!sample_has_kernel_counters(&zero));
+        for mutate in [
+            (|s: &mut RawSample| s.tx_bytes = 1) as fn(&mut RawSample),
+            |s| s.tx_packets = 1,
+            |s| s.rx_bytes = 1,
+            |s| s.rx_packets = 1,
+            |s| s.tx_dropped_packets = 1,
+            |s| s.tx_dropped_bytes = 1,
+            |s| s.tx_throttled_packets = 1,
+            |s| s.tx_throttled_bytes = 1,
+            |s| s.vcpu_ns = 1,
+            |s| s.vm_exits = 1,
+        ] {
+            let mut s = zero;
+            mutate(&mut s);
+            assert!(sample_has_kernel_counters(&s));
+        }
+        assert!(local_ifindexes().contains(&1), "loopback ifindex 1 exists");
     }
 }

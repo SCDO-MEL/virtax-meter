@@ -469,4 +469,141 @@ mod tests {
             "{bill}"
         );
     }
+
+    fn raw(ifindex: u32, tx: u64, rx: u64) -> RawSample {
+        RawSample {
+            ifindex,
+            tx_bytes: tx,
+            tx_packets: tx / 100,
+            rx_bytes: rx,
+            rx_packets: rx / 100,
+            tx_dropped_packets: tx / 1000,
+            tx_dropped_bytes: tx / 10,
+            tx_throttled_packets: tx / 2000,
+            tx_throttled_bytes: tx / 20,
+            vcpu_ns: tx * 10,
+            vm_exits: tx / 50,
+            sampled_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn restart_baseline_seed_bills_zero_then_exact_increments() {
+        // Daemon restarted with pinned maps: kernel counters survived at
+        // tx=15_083 rx=63_305, and the rebuilt ledger has a fresh epoch.
+        let mut ledger = LineageLedger::new();
+        ledger.on_boot(mk_identity("m_restart", "restart", "acme", 7), 5_000, None);
+        assert!(!ledger.has_sample_baseline("m_restart"));
+
+        let surviving = raw(7, 15_083, 63_305);
+        assert!(
+            ledger
+                .seed_restart_baseline("m_restart", surviving)
+                .unwrap()
+        );
+        assert!(ledger.has_sample_baseline("m_restart"));
+
+        // First post-restart tick observes the same counters: delta 0, nothing billed.
+        let first = ledger.record_sample("m_restart", surviving).unwrap();
+        assert_eq!(first, crate::model::ResourceCounters::default());
+        assert_eq!(
+            ledger.machine_totals("m_restart").unwrap(),
+            crate::model::ResourceCounters::default()
+        );
+
+        // Later traffic bills exactly new_total - baseline.
+        let next = raw(7, 19_000, 70_000);
+        let delta = ledger.record_sample("m_restart", next).unwrap();
+        assert_eq!(delta.tx_bytes, 19_000 - 15_083);
+        assert_eq!(delta.rx_bytes, 70_000 - 63_305);
+        assert_eq!(delta.tx_packets, 190 - 150);
+        assert_eq!(delta.rx_packets, 700 - 633);
+        assert_eq!(delta.tx_dropped_packets, 19 - 15);
+        assert_eq!(delta.tx_dropped_bytes, 1_900 - 1_508);
+        assert_eq!(delta.tx_throttled_packets, 9 - 7);
+        assert_eq!(delta.tx_throttled_bytes, 950 - 754);
+        assert_eq!(delta.vcpu_ns, 190_000 - 150_830);
+        assert_eq!(delta.vm_exits, 380 - 301);
+
+        let later = raw(7, 19_500, 70_200);
+        let delta2 = ledger.record_sample("m_restart", later).unwrap();
+        assert_eq!(delta2.tx_bytes, 500);
+        assert_eq!(delta2.rx_bytes, 200);
+
+        let totals = ledger.machine_totals("m_restart").unwrap();
+        assert_eq!(totals.tx_bytes, 19_500 - 15_083);
+        assert_eq!(totals.rx_bytes, 70_200 - 63_305);
+
+        // Seeding again after samples were recorded must not rewrite the baseline.
+        assert!(!ledger.seed_restart_baseline("m_restart", later).unwrap());
+        let delta3 = ledger
+            .record_sample("m_restart", raw(7, 19_600, 70_200))
+            .unwrap();
+        assert_eq!(delta3.tx_bytes, 100);
+    }
+
+    #[test]
+    fn restart_baseline_seed_traffic_between_seed_and_first_sample_is_billed_once() {
+        let mut ledger = LineageLedger::new();
+        ledger.on_boot(mk_identity("m_gap", "gap", "acme", 8), 1, None);
+        ledger
+            .seed_restart_baseline("m_gap", raw(8, 1_000, 2_000))
+            .unwrap();
+        let delta = ledger.record_sample("m_gap", raw(8, 1_300, 2_050)).unwrap();
+        assert_eq!(delta.tx_bytes, 300);
+        assert_eq!(delta.rx_bytes, 50);
+    }
+
+    #[test]
+    fn new_vm_without_reused_pin_bills_from_zero() {
+        // Brand-new VM created after the restart: no baseline is seeded, so the first
+        // sample bills everything the kernel counted since the tap was created.
+        let mut ledger = LineageLedger::new();
+        ledger.on_boot(mk_identity("m_new", "new", "acme", 40), 9_000, None);
+        assert!(!ledger.has_sample_baseline("m_new"));
+        let first = ledger.record_sample("m_new", raw(40, 2_500, 800)).unwrap();
+        assert_eq!(first.tx_bytes, 2_500);
+        assert_eq!(first.rx_bytes, 800);
+        assert_eq!(first.vcpu_ns, 25_000);
+        let second = ledger.record_sample("m_new", raw(40, 2_700, 900)).unwrap();
+        assert_eq!(second.tx_bytes, 200);
+        assert_eq!(second.rx_bytes, 100);
+        let totals = ledger.machine_totals("m_new").unwrap();
+        assert_eq!(totals.tx_bytes, 2_700);
+        assert_eq!(totals.rx_bytes, 900);
+    }
+
+    #[test]
+    fn counter_reset_after_seeded_baseline_does_not_underflow() {
+        let mut ledger = LineageLedger::new();
+        ledger.on_boot(mk_identity("m_reset", "reset", "acme", 9), 1, None);
+        ledger
+            .seed_restart_baseline("m_reset", raw(9, 50_000, 80_000))
+            .unwrap();
+        // Kernel entry was recreated (new < prev): bill the new value, never wrap around.
+        let delta = ledger.record_sample("m_reset", raw(9, 120, 30)).unwrap();
+        assert_eq!(delta.tx_bytes, 120);
+        assert_eq!(delta.rx_bytes, 30);
+        assert_eq!(delta.vcpu_ns, 1_200);
+        let delta2 = ledger.record_sample("m_reset", raw(9, 170, 30)).unwrap();
+        assert_eq!(delta2.tx_bytes, 50);
+        assert_eq!(delta2.rx_bytes, 0);
+        let totals = ledger.machine_totals("m_reset").unwrap();
+        assert_eq!(totals.tx_bytes, 170);
+        assert_eq!(totals.rx_bytes, 30);
+    }
+
+    #[test]
+    fn restart_baseline_seed_errors_for_unknown_machine_or_sealed_epoch() {
+        let mut ledger = LineageLedger::new();
+        assert!(ledger.seed_restart_baseline("nope", raw(1, 1, 1)).is_err());
+        assert!(!ledger.has_sample_baseline("nope"));
+        ledger.on_boot(mk_identity("m_stop", "stop", "acme", 3), 1, None);
+        ledger.on_stop("m_stop", None, 2).unwrap();
+        assert!(
+            ledger
+                .seed_restart_baseline("m_stop", raw(3, 1, 1))
+                .is_err()
+        );
+    }
 }

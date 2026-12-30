@@ -368,6 +368,46 @@ impl LineageLedger {
         Ok(delta)
     }
 
+    /// Install `baseline` as the active epoch's counter baseline without billing it.
+    ///
+    /// Used when the daemon restarts and reuses pinned BPF maps: the surviving kernel
+    /// counters already include usage that the previous process billed, and the rebuilt
+    /// in-memory ledger has no `last_raw`. Without a baseline the first `record_sample`
+    /// would bill the whole surviving cumulative value again.
+    ///
+    /// The baseline is only installed while the active epoch has not recorded any sample
+    /// yet (`last_raw == None`), so it never rewrites an epoch that is already tracking
+    /// deltas. Returns `Ok(true)` when the baseline was installed, `Ok(false)` otherwise.
+    pub fn seed_restart_baseline(
+        &mut self,
+        machine_id: &str,
+        baseline: RawSample,
+    ) -> Result<bool, LedgerError> {
+        let m = self
+            .machines
+            .get_mut(machine_id)
+            .ok_or_else(|| LedgerError::UnknownMachine(machine_id.to_owned()))?;
+        let epoch = m
+            .active_epoch_mut()
+            .ok_or_else(|| LedgerError::NoActiveEpoch(machine_id.to_owned()))?;
+        if epoch.last_raw.is_some() {
+            return Ok(false);
+        }
+        epoch.last_raw = Some(baseline);
+        m.identity.tap_ifindex = Some(baseline.ifindex);
+        self.ifindex_to_machine
+            .insert(baseline.ifindex, machine_id.to_owned());
+        Ok(true)
+    }
+
+    /// Whether the machine's active epoch already has a counter baseline (`last_raw`).
+    pub fn has_sample_baseline(&self, machine_id: &str) -> bool {
+        self.machines
+            .get(machine_id)
+            .and_then(MachineLedger::active_epoch)
+            .is_some_and(|e| e.last_raw.is_some())
+    }
+
     pub fn record_egress_event(
         &mut self,
         machine_id: &str,
